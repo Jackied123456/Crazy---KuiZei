@@ -1,4 +1,4 @@
-"""Build source from an explicit file list, without AppData, Git history or media."""
+"""Build source from an explicit file list, without AppData, Git history or arbitrary media."""
 import argparse
 import json
 from pathlib import Path, PurePosixPath
@@ -30,7 +30,7 @@ def build(destination):
             archive.writestr(entry,source.read_bytes())
     with zipfile.ZipFile(destination) as archive:
         if archive.testzip() is not None:raise RuntimeError('Source archive CRC failed')
-    print('SOURCE ARCHIVE:',len(files),'explicit entries; code/media release gates must also pass.')
+    print('SOURCE ARCHIVE:',len(files),'explicit entries; run the required checks before publishing.')
 
 
 if __name__=='__main__':

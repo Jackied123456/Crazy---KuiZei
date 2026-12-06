@@ -1,0 +1,164 @@
+{
+  "patrol": {
+    "label": "后方巡逻",
+    "steps": [
+      {
+        "clip": "patrol",
+        "label": "patrol",
+        "start_ms": 0,
+        "duration_ms": 1680,
+        "copies": {
+          "cheeky": "后方有动静。",
+          "guard": "后方有入镜变化。",
+          "absurd": "哨兵开始值班。"
+        }
+      },
+      {
+        "clip": "warning",
+        "label": "warning",
+        "start_ms": 0,
+        "duration_ms": 1680,
+        "copies": {
+          "cheeky": "屏幕先歇一下。",
+          "guard": "请给屏幕一点空间。",
+          "absurd": "屏幕进入休息时间。"
+        }
+      }
+    ]
+  },
+  "judge": {
+    "label": "暂停营业",
+    "steps": [
+      {
+        "clip": "earlaugh",
+        "label": "earlaugh",
+        "start_ms": 0,
+        "duration_ms": 1680,
+        "copies": {
+          "cheeky": "有事直接叫我。",
+          "guard": "需要交流请直接招呼。",
+          "absurd": "这块屏幕有点害羞。"
+        }
+      },
+      {
+        "clip": "arms",
+        "label": "arms",
+        "start_ms": 0,
+        "duration_ms": 1680,
+        "copies": {
+          "cheeky": "屏幕暂不营业。",
+          "guard": "当前内容暂不公开。",
+          "absurd": "屏幕的门先关一下。"
+        }
+      }
+    ]
+  },
+  "punch": {
+    "label": "礼貌广播",
+    "steps": [
+      {
+        "clip": "frown",
+        "label": "frown",
+        "start_ms": 0,
+        "duration_ms": 1680,
+        "copies": {
+          "cheeky": "给屏幕一点空间。",
+          "guard": "请尊重屏幕使用边界。",
+          "absurd": "隐私小门，轻轻合上。"
+        }
+      },
+      {
+        "clip": "salute",
+        "label": "salute",
+        "start_ms": 0,
+        "duration_ms": 1680,
+        "copies": {
+          "cheeky": "谢谢理解。",
+          "guard": "感谢配合。",
+          "absurd": "哨兵礼貌挥个手。"
+        }
+      }
+    ]
+  },
+  "combo": {
+    "label": "保护小连招",
+    "steps": [
+      {
+        "clip": "megaphone",
+        "label": "megaphone",
+        "start_ms": 0,
+        "duration_ms": 1680,
+        "copies": {
+          "cheeky": "这里有个小提醒。",
+          "guard": "请留意屏幕隐私。",
+          "absurd": "屏幕广播现在开始。"
+        }
+      },
+      {
+        "clip": "straight",
+        "label": "straight",
+        "start_ms": 0,
+        "duration_ms": 1680,
+        "copies": {
+          "cheeky": "先保护一下内容。",
+          "guard": "屏幕隐私需要照顾。",
+          "absurd": "小盾牌到岗。"
+        }
+      }
+    ]
+  },
+  "barrage": {
+    "label": "屏幕休息站",
+    "steps": [
+      {
+        "clip": "heart",
+        "label": "heart",
+        "start_ms": 0,
+        "duration_ms": 1680,
+        "copies": {
+          "cheeky": "有事叫我就好。",
+          "guard": "需要查看请先沟通。",
+          "absurd": "保护也可以很客气。"
+        }
+      },
+      {
+        "clip": "combo",
+        "label": "combo",
+        "start_ms": 0,
+        "duration_ms": 1680,
+        "copies": {
+          "cheeky": "先打个招呼吧。",
+          "guard": "查看内容前请先沟通。",
+          "absurd": "屏幕今天有门卫。"
+        }
+      }
+    ]
+  },
+  "encore": {
+    "label": "友好收尾",
+    "steps": [
+      {
+        "clip": "barrage",
+        "label": "barrage",
+        "start_ms": 0,
+        "duration_ms": 1680,
+        "copies": {
+          "cheeky": "屏幕空间，请保留。",
+          "guard": "请保留个人屏幕空间。",
+          "absurd": "小盾牌正在加班。"
+        }
+      },
+      {
+        "clip": "laugh",
+        "label": "laugh",
+        "start_ms": 0,
+        "duration_ms": 1680,
+        "copies": {
+          "cheeky": "谢谢保持距离。",
+          "guard": "感谢尊重使用边界。",
+          "absurd": "哨兵完成一个小动作。"
+        }
+      }
+    ]
+  }
+}

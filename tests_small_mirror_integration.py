@@ -85,17 +85,16 @@ class Tests(unittest.TestCase):
         obj.owner_samples = [np.ones(128,dtype=np.float32)]
         obj.enrolling = False;obj.owner_window = None;obj.custom_bar_size = None
         obj.owner_verifying=False;obj.ui_scale=1.
-        obj.attention_required=Value(False);obj.effect=Value('普通特写');obj.bugs=Value('关闭')
-        obj.record_enabled=Value(False);obj.preview_enabled=Value(False)
-        obj.owner_summary=Value();obj.record_summary=Value();obj.record_indicator=Value()
-        obj.frame_style=Value('普通特写')
+        obj.attention_required=Value(False);obj.bugs=Value('关闭')
+        obj.preview_enabled=Value(False)
+        obj.camera_notice_accepted=True
+        obj.owner_summary=Value()
         obj.performer_renderer=None;obj.performer_started_at=None;obj.performer_target=None;obj.tick_after=None
         obj.auto_mask=False;obj.protection_absent_since=None
         obj.attention_since=None;obj.attention_target=None;obj.attention_hits=0;obj.attention_serial=-1
-        obj.recorder=SimpleNamespace(target=None,recording=False,error='',finish=lambda:None,close=lambda:None)
         obj.protection_gate=cls_gate=self.events.EventSessionGate(threshold=.3,min_hits=2)
         obj.protection_serial=-1;obj.mask_active=False;obj.protected_windows=[];obj.protected_masks={}
-        obj.window_api=obj.window_picker=obj.recordings_panel=None
+        obj.window_api=obj.window_picker=None
         obj.selection_mode, obj.debug = 'none', Value(False)
         obj.roi_edit=obj.roi_draft=None;obj.roi_add_mode=False
         obj.roi_history={'detect':[],'exclude':[]}
@@ -127,12 +126,11 @@ class Tests(unittest.TestCase):
         config = obj.load_config()
         self.assertEqual([tuple(r) for r in config['rois']], [(.5, .1, .9, .8)])
         self.assertEqual(config['protect_regions'], [[30, 40, 200, 100]])
-        self.assertEqual((config['display_size'], config['sensitivity']), ('相框 560×340', '高'))
+        self.assertEqual((config['display_size'], config['sensitivity']), ('紧凑 400×340', '高'))
         self.assertEqual(config['exclusions'], [])
 
     def tick_face(self, obj, serial, now, face=(100,40,40,40)):
-        obj.worker.packet = self.core.FacePacket(serial=serial, timestamp=now,
-            frame=np.zeros((180,320,3),dtype=np.uint8), face=face, ready=True,identity_ready=True)
+        obj.worker.packet = self.observer_packet(serial,now,present=face is not None)
         with patch.object(self.app.time, 'monotonic', return_value=now):
             obj.tick()
 
@@ -145,12 +143,22 @@ class Tests(unittest.TestCase):
         self.assertEqual(obj.stats.total,1)
         self.assertEqual(obj.bar_until,0)
 
-    def test_short_loss_clears_old_image_and_resumes_without_recounting(self):
+    def test_dismissed_reminder_waits_thirty_seconds_without_stopping_detection_or_counting(self):
+        obj=self.make_app();obj.rois=[(0,0,1,1)];obj.guard_snooze_until=30
+        obj.show_bar=MagicMock()
+        for serial,now in enumerate((0,.2,.51,1,5),1):self.tick_face(obj,serial,now)
+        obj.show_bar.assert_not_called()
+        self.assertEqual(obj.stats.total,1)
+        self.tick_face(obj,6,30.1)
+        obj.show_bar.assert_called_once()
+        self.assertEqual(obj.stats.total,1)
+
+    def test_short_loss_keeps_guardian_and_resumes_without_recounting(self):
         obj = self.make_app(); obj.rois = [(0,0,1,1)]
         obj.show_bar = lambda *a, **kw: setattr(obj,'bar_shown',True)
         for serial,now in enumerate((0,.2,.51),1):self.tick_face(obj,serial,now)
         self.tick_face(obj,4,.8,None)
-        self.assertFalse(obj.bar_shown)
+        self.assertTrue(obj.bar_shown)
         self.assertTrue(obj.observer_active)
         self.tick_face(obj,5,1.0)
         self.assertTrue(obj.bar_shown)
@@ -212,8 +220,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(saved['exclusions'],[])
         self.assertEqual(set(saved),{'version','rois','exclusions','camera_index','sensitivity','resolution',
                                      'display_size','bar_position','protect_regions','debug','bar_size',
-                                     'effect','bugs','record_enabled','attention_required','frame_style',
-                                     'performer_motions','performer_phrases'})
+                                     'bugs','attention_required',
+                                     'performer_motions','performer_phrases','auto_cover_enabled'})
         self.assertEqual(self.events.StatsStore(obj.stats.path).total,1)
 
     def test_unregistered_or_enrolling_never_projects_counts_or_masks(self):
@@ -242,7 +250,7 @@ class Tests(unittest.TestCase):
 
     def test_data_directory_is_isolated_from_other_application_versions(self):
         with patch.dict(self.app.os.environ,{'LOCALAPPDATA':'C:/Synthetic/AppData'}):
-            self.assertEqual(self.app.default_data_dir(),Path('C:/Synthetic/AppData')/'Crazy'/'PublicBeta')
+            self.assertEqual(self.app.default_data_dir(),Path('C:/Synthetic/AppData')/'Crazy'/'Release')
 
     def test_floating_frame_only_repositions_when_geometry_changes(self):
         obj=self.make_app();obj.bar=Resource();obj.bar_canvas=Canvas();obj.bar_position=[100,100]
@@ -401,6 +409,7 @@ class Tests(unittest.TestCase):
             canvas.bindings['<ButtonPress-1>'](SimpleNamespace(x=100, y=100))
             canvas.bindings['<ButtonRelease-1>'](SimpleNamespace(x=300, y=240))
             self.assertEqual(obj.protect_regions, [[20, 20, 100, 80], [100, 100, 200, 140]])
+            self.assertTrue(obj.sensitive.get(), 'New fixed regions should apply the default auto-cover preference.')
             self.assertTrue(initial_mask.closed)
             self.assertEqual(len(obj.masks), 2, 'Editing active protection must rebuild all valid masks.')
             obj.show_mask()
@@ -431,42 +440,12 @@ class Tests(unittest.TestCase):
         self.assertEqual((obj.protect_regions, obj.masks), ([], []))
         self.assertFalse(obj.sensitive.get())
 
-    def test_head_window_sizes_real_crop_and_no_activation_flags(self):
-        obj = self.make_app()
-        self.assertEqual(obj.bar_size(), (360, 280))
-        sizes = set()
-        for name in self.app.HEAD_SIZES:
-            obj.display_size.set(name); sizes.add(obj.bar_size())
-        self.assertEqual(sizes, {(320, 240), (360, 280), (480, 360)})
-        obj.display_size.set('明显 360×280')
-        obj.rois = [(.25, .1, .6, .9)]
-        obj.bar, obj.bar_canvas = Resource(), Canvas()
-        obj.bar.focus_force = lambda: self.fail('Daily head window must not force focus.')
-        obj.ensure_bar = lambda: None
-        frame = np.full((180, 320, 3), 10, dtype=np.uint8)
-        frame[18:162, 80:192] = 20
-        resized = []
-        class Picture:
-            def __init__(self, pixels): self.height, self.width = pixels.shape[:2]
-            def resize(self, size, *args): resized.append(size); return self
-        def fromarray(pixels):
-            self.assertTrue(np.all(pixels == 20), 'Expanded head crop included own-face region.')
-            return Picture(pixels)
-        image = SimpleNamespace(fromarray=fromarray, Resampling=SimpleNamespace(BILINEAR=1))
-        cv = SimpleNamespace(cvtColor=lambda frame, code: frame, COLOR_BGR2RGB=1)
-        with patch.object(self.core, 'Image', image), patch.object(self.core, 'cv2', cv), \
-             patch.object(self.core, 'ImageTk', SimpleNamespace(PhotoImage=lambda picture: object())), \
-             patch.object(self.app, 'configure_floating_window') as configure:
-            obj.show_bar(self.core.FacePacket(frame=frame, face=(100, 40, 40, 40),identity_ready=True))
-        self.assertTrue(obj.bar_shown and resized)
-        self.assertIn('image', obj.bar_canvas.calls)
-        configure.assert_called_once_with(obj.bar, click_through=True, no_activate=True)
-
     def test_sensitivity_thresholds_and_overlapping_rois_emit_one_session_event(self):
         self.assertEqual(self.core.sensitivity_threshold('高'), .55)
         self.assertEqual(self.core.sensitivity_threshold('标准'), .75)
         rows = np.zeros((1, 15), dtype=np.float32)
         rows[0, :4] = [100, 40, 40, 40]
+        rows[0,4:14]=[110,50,130,50,120,62,112,74,128,74]
         rows[0, -1] = .65
         rois = [(.25, .1, .6, .9), (.2, .05, .7, .95)]
         high = self.core._interpret_faces(rows, 320, 180, rois, '高')
@@ -475,6 +454,7 @@ class Tests(unittest.TestCase):
         self.assertIsNotNone(high.face)
         self.assertIsNone(standard.face)
         self.assertFalse(standard.faces[0]['accepted'])
+        high.faces[0].update(identity='other',track_id=1,face_confirmed=True)
         obj = self.make_app(); obj.rois = rois
         obj.show_bar = lambda *a, **k: None
         clock = [0.0]
@@ -568,7 +548,8 @@ class Tests(unittest.TestCase):
         row=np.array([100,40,40,40,110,50,130,50,120,62,112,74,128,74,.99],dtype=np.float32)
         return self.core.FacePacket(serial=serial,timestamp=now,ready=True,identity_ready=True,
             frame=np.full((180,320,3),80,dtype=np.uint8),face=face if present else None,
-            faces=[{'bbox':face,'row':row,'track_id':target}] if present else [])
+            faces=[{'bbox':face,'row':row,'track_id':target,'identity':'other',
+                    'detection_accepted':True,'face_confirmed':True}] if present else [])
 
     def test_attention_requires_a_second_per_target_and_resets_on_turning_away(self):
         obj=self.make_app();obj.rois=[(0,0,1,1)];obj.attention_required.set(True)
@@ -591,7 +572,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(obj.stats.total,0)
 
     def test_brief_display_grace_is_actor_only_and_never_survives_turn_or_pause(self):
-        obj=self.make_app();obj.frame_style.set('动态相框')
+        obj=self.make_app()
         obj.observer_active=True;obj.last_reaction_at=10.;obj.performer_target=7
         obj.attention_required.set(True)
         missing=self.observer_packet(2,10.2,present=False)
@@ -605,18 +586,16 @@ class Tests(unittest.TestCase):
         away.faces[0]['identity']='owner'
         self.assertFalse(obj.keep_performer_during_miss(away,10.2))
 
-    def test_uncertain_detected_presence_covers_without_projecting_or_counting(self):
+    def test_uncertain_detected_presence_never_starts_cover_projection_or_count(self):
         obj=self.make_app();obj.rois=[(0,0,1,1)];obj.sensitive.set(True)
         obj.has_protection=lambda:True;obj.show_mask=MagicMock()
-        obj.record_enabled.set(True);obj.recorder.feed=MagicMock()
         for serial,now in ((1,0),(2,.17),(3,.34)):
             packet=self.observer_packet(serial,now);packet.face=None
             packet.faces[0].update(identity='uncertain',accepted=False,detection_accepted=True)
             shown=obj.observe_packet(packet,now)
-            obj.process_protection(packet,now);obj.process_recording(packet,now,shown)
+            obj.process_protection(packet,now)
             self.assertFalse(shown)
-        obj.show_mask.assert_called_once_with(automatic=True)
-        self.assertTrue(all(call.args[0] is None for call in obj.recorder.feed.call_args_list))
+        obj.show_mask.assert_not_called()
         self.assertEqual(obj.stats.total,0)
 
     def test_owner_only_presence_never_covers_or_projects(self):
@@ -675,13 +654,13 @@ class Tests(unittest.TestCase):
     def performer_app(self):
         self.core.load_dependencies()
         obj=self.make_app();obj.rois=[(0,0,1,1)]
-        obj.frame_style.set(self.app.FRAME_STYLES[0]);obj.display_size.set('相框 560×340')
+        obj.display_size.set('标准 440×360')
         obj.bar=Resource();obj.bar_canvas=Canvas();obj.ensure_bar=lambda:None
         calls=[]
-        def render(rgb,size,elapsed,protected=False):
-            calls.append((rgb,size,elapsed,protected))
+        def render(size,elapsed,protected=False,**kwargs):
+            calls.append((None,size,elapsed,protected))
             return self.core.Image.new('RGB',size,'white')
-        obj.performer_renderer=SimpleNamespace(render=render)
+        obj.performer_renderer=SimpleNamespace(render_guard=render)
         return obj,calls
 
     def test_performer_camera_off_preview_advances_without_recording_counts_or_masks(self):
@@ -692,7 +671,7 @@ class Tests(unittest.TestCase):
             with patch.object(self.app.time,'monotonic',return_value=51.2):obj.tick()
         self.assertAlmostEqual(calls[-1][2],1.2)
         self.assertIsNone(calls[-1][0]);self.assertFalse(calls[-1][3])
-        self.assertIsNone(obj.worker);self.assertIsNone(obj.recorder.target)
+        self.assertIsNone(obj.worker);self.assertFalse(hasattr(obj,'recorder'))
         self.assertEqual(obj.stats.total,0);self.assertEqual(obj.masks,[])
         self.assertTrue(obj.demo_bar);self.assertEqual(obj.bar_until,float('inf'))
         obj.preview_performer()
@@ -704,7 +683,7 @@ class Tests(unittest.TestCase):
              patch.object(self.app,'configure_floating_window'):
             for now,target in ((50,1),(53,1),(54,2)):
                 with patch.object(self.app.time,'monotonic',return_value=now):
-                    obj.show_bar(self.observer_packet(int(now),now,target))
+                    obj.show_bar(target=target)
         self.assertEqual([call[2] for call in calls],[0,3,0])
         obj.hide_bar()
         self.assertFalse(obj.bar_shown);self.assertIsNone(obj.bar_image)
@@ -718,7 +697,7 @@ class Tests(unittest.TestCase):
         with patch.object(self.app.time,'monotonic',return_value=5), \
              patch.object(self.core.ImageTk,'PhotoImage',lambda image:object()), \
              patch.object(self.app,'configure_floating_window') as position:
-            obj.show_bar(self.observer_packet(1,5));obj.show_bar(self.observer_packet(2,5.1))
+            obj.show_bar(target=1);obj.show_bar(target=1)
         self.assertTrue(calls[-1][3]);obj.paint_mask_frames.assert_not_called()
         self.assertTrue(obj.bar_shown);self.assertNotIn('withdraw',obj.bar.calls)
         position.assert_called_once()
@@ -752,31 +731,6 @@ class Tests(unittest.TestCase):
             obj.process_protection(packet,t)
         self.assertFalse(obj.mask_active)
 
-    def test_recording_gets_clean_observer_crop_with_performer_and_effects_selected(self):
-        obj,calls=self.performer_app();obj.record_enabled.set(True)
-        obj.effect.set('大头');obj.bugs.set('特写里')
-        packet=self.observer_packet(1,5);original=packet.frame.copy()
-        crops=[];obj.recorder.feed=lambda crop,*args:crops.append(crop)
-        obj.process_recording(packet,5,True)
-        self.assertEqual(len(crops),1)
-        np.testing.assert_array_equal(crops[0],obj.clean_observer_crop(packet))
-        np.testing.assert_array_equal(packet.frame,original)
-        self.assertEqual(calls,[])
-
-    def test_partial_observer_is_displayed_and_recorded_instead_of_hidden_on_overlap(self):
-        obj,calls=self.performer_app();obj.record_enabled.set(True)
-        packet=self.observer_packet(1,5);packet.owner_boxes=[(65,50,50,50)]
-        packet.private_boxes=list(packet.owner_boxes);original=packet.frame.copy()
-        crop=obj.clean_observer_crop(packet)
-        self.assertIsNotNone(crop);self.assertLess(crop.shape[1],64)
-        crops=[];obj.recorder.feed=lambda image,*args:crops.append(image)
-        obj.process_recording(packet,5,True)
-        with patch.object(self.core.ImageTk,'PhotoImage',lambda image:object()), \
-             patch.object(self.app,'configure_floating_window'):
-            obj.show_bar(packet)
-        self.assertTrue(obj.bar_shown);self.assertIsNotNone(calls[-1][0])
-        np.testing.assert_array_equal(crops[0],crop)
-        np.testing.assert_array_equal(calls[-1][0],self.core.cv2.cvtColor(crop,self.core.cv2.COLOR_BGR2RGB))
-        np.testing.assert_array_equal(packet.frame,original)
 
 if __name__ == '__main__': unittest.main(verbosity=2)
+

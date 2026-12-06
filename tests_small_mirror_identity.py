@@ -2,7 +2,7 @@
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import numpy as np
 
 import small_mirror_identity as identity
@@ -21,7 +21,86 @@ class Recognizer:
 
 def face(x=20,owner=True):
     return dict(bbox=(x,20,80,90),confidence=.99,
-                test_feature=feature(0 if owner else 1))
+                face_confirmed=True,test_feature=feature(0 if owner else 1))
+
+
+class RecognitionInputTests(unittest.TestCase):
+    """Synthetic native pixels exercise input gates without loading a model."""
+    def setUp(self):
+        import cv2
+        self.recognizer=identity.SFace.__new__(identity.SFace)
+        self.recognizer.cv2=cv2
+        self.recognizer.engine=MagicMock()
+        self.recognizer.engine.feature.return_value=feature(0)
+        self.frame=np.random.default_rng(31).integers(35,220,(140,180,3),dtype=np.uint8)
+
+    def candidate(self):
+        return dict(bbox=(20,20,80,90),confidence=.95,face_confirmed=True,
+                    row=[20,20,80,90,40,45,70,45,55,60,45,85,65,85,.95])
+
+    def test_clear_native_input_can_match_and_supply_negative_identity_evidence(self):
+        item=self.candidate()
+        self.assertIsNotNone(self.recognizer.feature(self.frame,item))
+        self.assertTrue(item['identity_quality_ok'])
+        self.assertTrue(item['identity_nonowner_ready'])
+        self.recognizer.engine.alignCrop.assert_called_once()
+
+    def test_whole_crop_texture_cannot_hide_a_flat_eye_occluder(self):
+        item=self.candidate()
+        self.frame[35:56,28:82]=140
+        # Most of the synthetic face remains sharp; eye regions do not.
+        crop=self.frame[20:110,20:100]
+        gray=self.recognizer.cv2.cvtColor(crop,self.recognizer.cv2.COLOR_BGR2GRAY)
+        self.assertGreater(self.recognizer.cv2.Laplacian(gray,self.recognizer.cv2.CV_64F).var(),15)
+        self.assertIsNone(self.recognizer.feature(self.frame,item))
+        self.assertFalse(item['identity_nonowner_ready'])
+        self.assertIn('眼睛',item['identity_hint'])
+        self.recognizer.engine.feature.assert_not_called()
+
+    def test_flat_mouth_occluder_is_rejected_before_embedding(self):
+        item=self.candidate();self.frame[77:94,45:66]=145
+        self.assertIsNone(self.recognizer.feature(self.frame,item))
+        self.assertFalse(item['identity_quality_ok'])
+        self.recognizer.engine.alignCrop.assert_not_called()
+
+    def test_noisy_background_with_inconsistent_landmarks_is_not_identity_input(self):
+        item=self.candidate();item['row'][8:10]=[155,10]
+        self.assertIsNone(self.recognizer.feature(self.frame,item))
+        self.assertEqual(item['identity_quality'],'unreliable')
+        self.recognizer.engine.alignCrop.assert_not_called()
+
+    def test_weak_but_usable_face_can_match_owner_without_affirming_other(self):
+        item=self.candidate();item['confidence']=.60;item['row'][-1]=.60
+        self.assertIsNotNone(self.recognizer.feature(self.frame,item))
+        self.assertTrue(item['identity_quality_ok'])
+        self.assertFalse(item['identity_nonowner_ready'])
+
+    def test_explicit_detector_rejection_cannot_be_overridden_by_recognizer(self):
+        item=self.candidate();item['face_confirmed']=False
+        self.assertIsNone(self.recognizer.feature(self.frame,item))
+        self.recognizer.engine.feature.assert_not_called()
+
+    def test_occluded_owner_cannot_anchor_distant_face_even_during_owner_bridge(self):
+        def distant():
+            return dict(bbox=(140,20,20,25),confidence=.95,face_confirmed=True,
+                        row=[140,20,20,25,145,27,155,27,150,32,147,39,153,39,.95])
+        tracker=identity.OwnerTracker(self.recognizer,[feature(0)]*3)
+        for now in (0,.2):
+            result=tracker.update(self.frame,[self.candidate(),distant()],now)
+        self.assertEqual([item['identity'] for item in result],['owner','other'])
+        self.assertEqual(result[1]['identity_source'],'same-frame')
+        self.frame[35:56,28:82]=140
+        result=tracker.update(self.frame,[self.candidate(),distant()],.3)
+        self.assertEqual(result[0]['identity'],'owner')
+        self.assertEqual(result[0]['identity_quality'],'unreliable')
+        self.assertEqual(result[1]['identity'],'uncertain')
+        self.assertNotIn('identity_source',result[1])
+
+    def test_clipped_enrollment_has_feedback_instead_of_an_opencv_error(self):
+        item=self.candidate();item['bbox']=(170,20,80,90)
+        value,reason=self.recognizer.enrollment_feature(self.frame,item)
+        self.assertIsNone(value);self.assertIn('整张脸',reason)
+        self.recognizer.engine.feature.assert_not_called()
 
 class IdentityTests(unittest.TestCase):
     def test_rejects_invalid_vectors(self):
@@ -58,6 +137,44 @@ class IdentityTests(unittest.TestCase):
         self.assertNotEqual(item['identity'],'owner')
         item=tracker.update(None,[face(20,False)],.9)[0]
         self.assertEqual(item['identity'],'other')
+
+    def test_repeated_unreliable_low_matches_do_not_turn_owner_into_other(self):
+        tracker=identity.OwnerTracker(Recognizer(),[feature(0)]*3)
+        tracker.update(None,[face()],0);tracker.update(None,[face()],.2)
+        for now in (.71,.9,1.1,1.3):
+            item=face(owner=False);item['identity_nonowner_ready']=False
+            item['identity_quality']='unreliable'
+            self.assertNotEqual(tracker.update(None,[item],now)[0]['identity'],'other')
+        self.assertEqual(tracker.update(None,[face()],1.5)[0]['identity'],'uncertain')
+        self.assertEqual(tracker.update(None,[face()],1.7)[0]['identity'],'owner')
+
+    def test_same_frame_anchor_requires_confirmed_independent_face(self):
+        tracker=identity.OwnerTracker(Recognizer(),[feature(0)]*3)
+        tracker.update(None,[face()],0);tracker.update(None,[face()],.2)
+        for state in ({},dict(face_confirmed=False),dict(face_confirmed=True,identity_quality='unreliable')):
+            other=dict(bbox=(180,20,20,25),confidence=.9,test_feature=None,**state)
+            faces=tracker.update(None,[face(),other],.3)
+            self.assertEqual(faces[1]['identity'],'uncertain')
+            self.assertNotIn('identity_source',faces[1])
+        other=dict(bbox=(180,20,20,25),confidence=.9,test_feature=None,face_confirmed=True,identity_quality='too_small')
+        faces=tracker.update(None,[face(),other],.4)
+        self.assertEqual(faces[1]['identity'],'other')
+        self.assertEqual(faces[1]['identity_source'],'same-frame')
+
+    def test_low_quality_native_frame_revokes_cached_other_before_check_interval(self):
+        class InputRecognizer(Recognizer):
+            def quality(self,frame,item):
+                ready=item.get('test_quality',True)
+                item['identity_quality']='ready' if ready else 'unreliable'
+                item['identity_nonowner_ready']=ready
+                return ready
+            def feature(self,frame,item):
+                return super().feature(frame,item) if self.quality(frame,item) else None
+        tracker=identity.OwnerTracker(InputRecognizer(),[feature(0)]*3)
+        tracker.update(None,[face(owner=False)],0)
+        self.assertEqual(tracker.update(None,[face(owner=False)],.2)[0]['identity'],'other')
+        item=face(owner=False);item['test_quality']=False
+        self.assertEqual(tracker.update(None,[item],.3)[0]['identity'],'uncertain')
 
     def test_crossing_forces_verification_even_inside_cache_interval(self):
         tracker=identity.OwnerTracker(Recognizer(),[feature(0)]*3)

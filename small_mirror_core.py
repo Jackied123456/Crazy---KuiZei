@@ -22,6 +22,7 @@ COOLDOWN_SECONDS = 10.0
 MAX_FRAME_AGE = 0.8
 MIN_FACE_PIXELS = 12
 MIN_ROI_OVERLAP = 0.60
+MAX_FACE_RECHECKS = 5  # A current owner plus up to four displayed observers.
 MAX_DETECTION_WIDTH = 1280
 PREVIEW_SCORE = 0.35
 SENSITIVITY_SCORES = {"高": 0.55, "标准": 0.75}
@@ -293,6 +294,86 @@ class FacePacket:
 FramePacket = FacePacket
 
 
+def face_landmark_quality(row):
+    """Check the five-point geometry, not landmark visibility or identity.
+
+    YuNet returns coordinates even for some weak background candidates. Finite
+    values alone do not prove they describe a face. All tolerances are relative
+    to the native face box so the same checks apply to distant/tilted heads.
+    """
+    try:
+        if len(row) < 15:
+            return False, '五官信息不足'
+        values = [float(value) for value in row[:14]]
+    except (TypeError, ValueError, OverflowError):
+        return False, '五官信息无效'
+    if not all(math.isfinite(value) for value in values):
+        return False, '五官信息无效'
+    x,y,w,h = values[:4]
+    if min(w,h) <= 0:
+        return False, '人脸尺寸无效'
+    points = list(zip(values[4:14:2],values[5:14:2]))
+    if any(not (-.12 <= (px-x)/w <= 1.12 and -.12 <= (py-y)/h <= 1.12)
+           for px,py in points):
+        return False, '五官位置超出脸框'
+    eye1,eye2,nose,mouth1,mouth2 = points
+    ex,ey = eye2[0]-eye1[0],eye2[1]-eye1[1]
+    eye_distance = math.hypot(ex,ey)
+    mouth_distance = math.dist(mouth1,mouth2)
+    if not (.12*w <= eye_distance <= .95*w and .08*w <= mouth_distance <= .90*w):
+        return False, '眼部或嘴部结构不完整'
+    if not (.18 <= mouth_distance/eye_distance <= 1.65):
+        return False, '五官比例不合理'
+    eye_center = ((eye1[0]+eye2[0])/2,(eye1[1]+eye2[1])/2)
+    mouth_center = ((mouth1[0]+mouth2[0])/2,(mouth1[1]+mouth2[1])/2)
+    ux,uy = ex/eye_distance,ey/eye_distance
+    vx,vy = -uy,ux
+    mx,my = mouth_center[0]-eye_center[0],mouth_center[1]-eye_center[1]
+    depth = mx*vx+my*vy
+    if depth < 0:
+        vx,vy,depth = -vx,-vy,-depth
+    if not (.12*h <= depth <= .95*h) or abs(mx*ux+my*uy) > .60*w:
+        return False, '眼部与嘴部位置不合理'
+    nx,ny = nose[0]-eye_center[0],nose[1]-eye_center[1]
+    if not (.03 <= (nx*vx+ny*vy)/depth <= 1.20) or abs(nx*ux+ny*uy) > .75*w:
+        return False, '鼻部位置不合理'
+    if abs((mouth2[0]-mouth1[0])*vx+(mouth2[1]-mouth1[1])*vy) > .30*h:
+        return False, '嘴部位置不合理'
+    return True, ''
+
+
+def _row_overlap(first, second):
+    x,y,w,h = (float(value) for value in first[:4])
+    bx,by,bw,bh = (float(value) for value in second[:4])
+    area = max(0,min(x+w,bx+bw)-max(x,bx))*max(0,min(y+h,by+bh)-max(y,by))
+    return area/max(1,w*h+bw*bh-area), area/max(1,min(w*h,bw*bh))
+
+
+def _landmark_distance(first, second):
+    try:
+        distances = [math.hypot(float(first[index])-float(second[index]),
+                                float(first[index+1])-float(second[index+1]))
+                     for index in range(4,14,2)]
+        scale = max(1,min((float(first[2])+float(second[2]))/2,
+                          (float(first[3])+float(second[3]))/2))
+        return sum(distances)/len(distances)/scale
+    except (TypeError,ValueError,IndexError,OverflowError):
+        return math.inf
+
+
+def same_face_rows(first, second):
+    """Merge mapped duplicate landmarks without collapsing adjacent heads."""
+    iou,containment = _row_overlap(first,second)
+    first_good,_ = face_landmark_quality(first)
+    second_good,_ = face_landmark_quality(second)
+    if first_good and second_good:
+        distance = _landmark_distance(first,second)
+        return (iou > .30 and distance < .30) or (containment > .85 and distance < .18)
+    # Invalid geometry may remain useful for preview, but never supplies
+    # evidence that an additional valid independent face was discovered.
+    return iou > .30
+
+
 def _interpret_faces(rows, width, height, rois, sensitivity="高", scale_x=1.0, scale_y=1.0, exclusions=None):
     threshold = sensitivity_threshold(sensitivity)
     normalized = normalize_rois(rois)
@@ -301,8 +382,12 @@ def _interpret_faces(rows, width, height, rois, sensitivity="高", scale_x=1.0, 
     if rows is None:
         return result
     for row in rows:
-        x, y, w, h, score = (float(row[0]), float(row[1]), float(row[2]),
-                              float(row[3]), float(row[-1]))
+        try:
+            if len(row)<15:continue
+            x, y, w, h, score = (float(row[0]), float(row[1]), float(row[2]),
+                                  float(row[3]), float(row[-1]))
+        except (TypeError,ValueError,OverflowError):
+            continue
         if not all(math.isfinite(value) for value in (x, y, w, h, score)) or min(w, h) <= 0:
             continue
         left, top = max(0, math.floor(x * scale_x)), max(0, math.floor(y * scale_y))
@@ -313,14 +398,24 @@ def _interpret_faces(rows, width, height, rois, sensitivity="高", scale_x=1.0, 
         region = matching_region(bbox, width, height, normalized)
         excluded = excluded_face(bbox, width, height, exclusions)
         good = (not excluded and region is not None and score >= threshold and min(bbox[2:]) >= MIN_FACE_PIXELS)
-        mapped = list(float(value) for value in row)
+        try:
+            mapped = list(float(value) for value in row)
+        except (TypeError,ValueError,OverflowError):
+            continue
         mapped[:4] = [x*scale_x,y*scale_y,w*scale_x,h*scale_y]
         for coordinate in range(4,14):
             mapped[coordinate] *= scale_x if coordinate%2==0 else scale_y
-        candidate = {"bbox": bbox, "confidence": score, "accepted": good, "row": mapped,
-                     "region_index": region, "excluded": excluded,"detection_accepted":good}
+        geometry,reason = face_landmark_quality(mapped)
+        if geometry and any(not (0 <= mapped[index] < width and 0 <= mapped[index+1] < height)
+                            for index in range(4,14,2)):
+            geometry,reason = False,'五官超出相机画面'
+        confirmed = bool(geometry and score>=SENSITIVITY_SCORES['高'] and min(bbox[2:])>=MIN_FACE_PIXELS)
+        if geometry and not confirmed:reason='人脸候选不够清楚'
+        candidate = {"bbox": bbox, "confidence": score, "accepted": bool(good and confirmed), "row": mapped,
+                     "region_index": region, "excluded": excluded,"detection_accepted":good,
+                     "face_confirmed":confirmed,"face_quality_reason":reason}
         result.faces.append(candidate)
-        if good:
+        if candidate['accepted']:
             accepted.append(candidate)
     if accepted:
         selected = max(accepted, key=lambda item: (item["bbox"][2] * item["bbox"][3], item["confidence"]))
@@ -337,16 +432,18 @@ def classify_faces(detection, rois, enrolled, enrolling=False, preferred_track=N
         detected=item.get('detection_accepted',item.get('accepted',False))
         item['detection_accepted']=detected
         role=item.get('identity','uncertain')
-        item['protection_candidate']=bool(detected and role!='owner' and enrolled and not enrolling)
-        item['accepted']=bool(detected and role=='other' and enrolled and not enrolling)
+        confirmed=item.get('face_confirmed',True)
+        item['protection_candidate']=bool(detected and confirmed and role=='other' and enrolled and not enrolling)
+        item['accepted']=item['protection_candidate']
         if role=='owner':reason='本人 · 已排除'
         elif item.get('region_index') is None:reason='检测区外 · 把检测框画大一些'
+        elif not confirmed:reason=item.get('face_quality_reason') or '疑似人脸 · 等待复核'
         elif not detected:reason='人脸没看清 · 调整光线或灵敏度'
         elif not enrolled:reason='先点“认识我”录入本人'
         elif enrolling:reason='录入中 · 暂停回敬'
         elif role=='other':reason=('另一张脸 · 本人已在画面中排除'
                                   if item.get('identity_source')=='same-frame' else '非本人 · 已检测到')
-        else:reason=item.get('identity_hint') or '身份待确认 · 先保护内容，暂不投射'
+        else:reason=item.get('identity_hint') or '身份待确认 · 暂不触发保护'
         item['reason']=reason
         if item['accepted']:eligible.append(item)
     selected=next((item for item in eligible if preferred_track is not None
@@ -416,16 +513,45 @@ class YuNetDetector:
         # NMS after mapping EVERY coordinate back to the captured frame. A
         # duplicate uncertain detection must not redact a verified portrait.
         selected=[]
-        for row in sorted(rows,key=lambda row:float(row[-1]),reverse=True):
-            x,y,w,h=row[:4]
-            duplicate=False
-            for other in selected:
-                bx,by,bw,bh=other[:4]
-                area=max(0,min(x+w,bx+bw)-max(x,bx))*max(0,min(y+h,by+bh)-max(y,by))
-                if area/max(1,w*h+bw*bh-area)>.30:
-                    duplicate=True;break
+        for row in sorted(rows,key=lambda row:(face_landmark_quality(row)[0],float(row[-1])),reverse=True):
+            duplicate=any(same_face_rows(row,other) for other in selected)
             if not duplicate:selected.append(row)
         return selected
+
+    def confirm_candidate(self,frame,candidate,sensitivity):
+        """Recheck original local context at a different scale using YuNet.
+
+        This is a consistency check with the bundled model, not an independent
+        model vote or a claim of liveness/occlusion recognition. Crops and their
+        pixels are local temporaries and are never retained between frames.
+        """
+        height,width=frame.shape[:2]
+        x,y,w,h=candidate['bbox']
+        cx,cy=x+w/2,y+h/2
+        context=max(96,math.ceil(max(w,h)*2.4))
+        left,top=max(0,math.floor(cx-context/2)),max(0,math.floor(cy-context/2))
+        right,bottom=min(width,math.ceil(cx+context/2)),min(height,math.ceil(cy+context/2))
+        if right<=left or bottom<=top:return False
+        crop=frame[top:bottom,left:right]
+        cw,ch=right-left,bottom-top
+        scale=min(3.,320/max(cw,ch))
+        rw,rh=max(1,round(cw*scale)),max(1,round(ch*scale))
+        review=cv2.resize(crop,(rw,rh),interpolation=cv2.INTER_LINEAR if scale>1 else cv2.INTER_AREA)
+        self.detector.setInputSize((rw,rh))
+        _status,rows=self.detector.detect(review)
+        threshold=max(.75,sensitivity_threshold(sensitivity))
+        for original in (() if rows is None else rows):
+            row=[float(value) for value in original]
+            if len(row)<15 or row[-1]<threshold:continue
+            row[0]=row[0]*cw/rw+left;row[1]=row[1]*ch/rh+top
+            row[2]*=cw/rw;row[3]*=ch/rh
+            for index in range(4,14):
+                row[index]=row[index]*(cw/rw if index%2==0 else ch/rh)+(left if index%2==0 else top)
+            geometry,_=face_landmark_quality(row)
+            iou,_=_row_overlap(candidate['row'],row)
+            if geometry and iou>.25 and _landmark_distance(candidate['row'],row)<.24:
+                return True
+        return False
 
     def detect(self, frame, rois, sensitivity="高", exclusions=None):
         sensitivity_threshold(sensitivity)
@@ -444,6 +570,7 @@ class YuNetDetector:
         base=_interpret_faces(rows,width,height,rois,sensitivity,
                               width/target_width,height/target_height,exclusions)
         combined=[item['row'] for item in base.faces]
+        zoom_rows=[]
         tiles=self.zoom_tiles(width,height,rois)
         now=time.monotonic()
         if tiles:
@@ -472,10 +599,43 @@ class YuNetDetector:
                     if (original[0]<2 or original[1]<2 or original[0]+original[2]>zw-2
                             or original[1]+original[3]>zh-2):continue
                     combined.append(row)
+                    zoom_rows.append(row)
                     if (row[-1]>=sensitivity_threshold(sensitivity) and min(row[2:4])<64
                             and matching_region(row[:4],width,height,rois) is not None):
                         self.focus_tile=(left,top,right,bottom);self.focus_seen=now
-        return _interpret_faces(self.merge_rows(combined),width,height,rois,sensitivity,exclusions=exclusions)
+        result=_interpret_faces(self.merge_rows(combined),width,height,rois,sensitivity,exclusions=exclusions)
+        reviews=0
+        for item in result.faces:
+            supported=any(base_item['confidence']>=sensitivity_threshold(sensitivity)
+                          and base_item['face_confirmed'] and same_face_rows(item['row'],base_item['row'])
+                          for base_item in base.faces)
+            tiled=any(same_face_rows(item['row'],row) for row in zoom_rows)
+            item['detection_source']='frame+tile' if supported and tiled else 'frame' if supported else 'tile' if tiled else 'frame'
+            needs_review=bool(item['face_confirmed'] and (not supported or item['confidence']<.78
+                                                       or min(item['bbox'][2:])<28))
+            item['face_recheck_required']=needs_review
+            # A face outside rear regions may be the current owner. It needs
+            # the same evidence before its presence can exclude another face.
+            if needs_review:
+                item['face_confirmed']=False
+                item['face_quality_reason']='疑似人脸 · 等待局部复核'
+                if reviews<MAX_FACE_RECHECKS:
+                    reviews+=1
+                    try:
+                        item['face_confirmed']=self.confirm_candidate(frame,item,sensitivity)
+                    except Exception:
+                        # One failed consistency check is not camera failure
+                        # and never supplies affirmative evidence of a person.
+                        item['face_quality_reason']='局部复核暂未完成'
+                    else:
+                        item['face_quality_reason']='' if item['face_confirmed'] else '疑似人脸 · 局部复核未通过'
+            item['accepted']=bool(item['detection_accepted'] and item['face_confirmed'])
+        eligible=[item for item in result.faces if item['accepted']]
+        chosen=max(eligible,key=lambda item:(item['bbox'][2]*item['bbox'][3],item['confidence']),default=None)
+        result.face=chosen['bbox'] if chosen else None
+        result.region_index=chosen['region_index'] if chosen else None
+        result.roi=normalize_rois(rois)[result.region_index] if chosen else None
+        return result
 
 
 class CameraWorker(threading.Thread):
@@ -613,6 +773,7 @@ class CameraWorker(threading.Thread):
                     elif action=='begin':
                         enrollment=Enrollment(recognizer,value['track_id'],automatic=value.get('auto',False)) if isinstance(value,dict) else Enrollment(recognizer,value)
                     elif action=='capture' and enrollment:enrollment.capture()
+                    elif action=='manual_last_pose' and enrollment:enrollment.manual_last_capture()
                     elif action=='retry' and enrollment:enrollment.retry()
                     elif action=='cancel':enrollment=None
                 if resolution != applied_resolution:

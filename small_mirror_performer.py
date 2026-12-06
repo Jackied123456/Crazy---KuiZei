@@ -20,20 +20,20 @@ BORDER = '#3C4E40'
 SOFT = '#2D3B31'
 
 MOTIONS = (
-    ('patrol', '后排巡逻', None, 'cheeky'),
-    ('judge', '冷脸劝退', None, 'cheeky'),
-    ('punch', '暴躁又客气', None, 'cheeky'),
-    ('combo', '回敬小连招', None, 'cheeky'),
-    ('barrage', '眼神劝退术', None, 'cheeky'),
-    ('encore', '后排散场啦', None, 'cheeky'),
+    ('patrol', '后方巡逻', None, 'guard'),
+    ('judge', '暂停营业', None, 'guard'),
+    ('punch', '礼貌广播', None, 'guard'),
+    ('combo', '保护小连招', None, 'guard'),
+    ('barrage', '屏幕休息站', None, 'guard'),
+    ('encore', '友好收尾', None, 'guard'),
 )
 PHRASES = (
-    ('cheeky', '欠欠的', '台词', ('轻轻提醒',)),
+    ('cheeky', '轻松一点', '台词', ('轻轻提醒',)),
     ('guard', '屏幕哨兵', '台词', ('直接提醒',)),
     ('absurd', '抽象一点', '台词', ('节目效果',)),
 )
 DEFAULT_MOTIONS = [row[0] for row in MOTIONS]
-DEFAULT_PHRASES = ['cheeky']
+DEFAULT_PHRASES = ['guard']
 CLIP_FILES = {
     'patrol': 'patrol.gif', 'warning': 'close-warning.gif',
     'earlaugh': 'ear-laugh.gif', 'arms': 'arms-chin.gif',
@@ -46,6 +46,39 @@ MAX_GIF_BYTES=20*1024*1024
 MAX_GIF_PIXELS=2_000_000
 MAX_GIF_FRAMES=300
 MAX_LIBRARY_PIXELS=96_000_000
+MAX_OBSERVERS=4
+PREVIEW_ACTOR_FILE='optional-actor-preview.png'
+PREVIEW_POSES={'patrol':1,'warning':1,'earlaugh':5,'arms':0,'frown':3,'salute':1,
+               'megaphone':1,'straight':2,'heart':5,'combo':1,'barrage':3,'laugh':4}
+
+
+def preview_actor_path():
+    return Path(__file__).resolve().parent/'assets'/'local-preview'/PREVIEW_ACTOR_FILE
+
+
+def preview_gif_dir():
+    return Path(__file__).resolve().parent/'assets'/'local-preview'
+
+
+def _load_preview_actor():
+    """Read the approved static atlas only, never any camera or user-profile image.
+
+    The public source manifest omits this optional, local-preview character file.
+    Without it, the existing original sentry remains available.
+    """
+    path=preview_actor_path()
+    try:
+        if path.is_symlink() or path.stat().st_size>5*1024*1024:return ()
+        with Image.open(path) as source:
+            if source.format!='PNG' or source.size!=(1536,1024):return ()
+            atlas=source.convert('RGB')
+        # These rectangles omit the approved contact sheet's white gutters.
+        columns=((3,506),(517,1020),(1031,1533))
+        rows=((3,499),(510,1021))
+        return tuple(atlas.crop((left,top,right,bottom))
+                     for top,bottom in rows for left,right in columns)
+    except (OSError,ValueError,Image.DecompressionBombError):
+        return ()
 
 
 def normalize_choices(values, valid_ids, defaults):
@@ -124,6 +157,8 @@ class _Clip:
     def __init__(self, path):
         if Path(path).is_symlink() or Path(path).stat().st_size>MAX_GIF_BYTES:
             raise ValueError('Local GIF is linked or too large')
+        # Some imported clips contain their own speech bubbles.
+        self.has_caption = Path(path).parent.resolve() == preview_gif_dir().resolve()
         self.frames = []
         self.ends = []
         total = 0
@@ -151,7 +186,7 @@ class _Clip:
 
 def builtin_asset_dir():
     # In a frozen build __file__ is inside the extracted application bundle.
-    return Path(__file__).resolve().parent/'assets'/'yaoshui'
+    return Path(__file__).resolve().parent/'assets'/'guardian'
 
 
 class _ClipLibrary:
@@ -165,6 +200,8 @@ class _ClipLibrary:
             try:
                 for clip,filename in CLIP_FILES.items():
                     locations=[Path(asset_dir)/filename]
+                    local_preview=preview_gif_dir()/filename
+                    if local_preview not in locations:locations.append(local_preview)
                     fallback=builtin_asset_dir()/filename
                     if fallback not in locations:locations.append(fallback)
                     for path in locations:
@@ -218,13 +255,13 @@ class PerformerFrameRenderer:
         self.cache_limit_bytes = 32 * 1024 * 1024
         self._warmed = set()
         self._fonts = {}
-        self._backgrounds = OrderedDict()
+        self._preview_poses = _load_preview_actor()
         manifest = self.asset_dir / 'programs.json'
         self.definitions = json.loads(manifest.read_text(encoding='utf-8-sig'))
         self.configure(motions, phrases)
         # Fill the small programme's first-clip cache before animation begins.
         first = self.program.state(0)
-        self._warm_clip(first.clip, self._layout((640, 400))['actor_size'])
+        self._warm_clip(first.clip, self._guard_layout((400, 340))['actor_size'])
 
     def wait_for_assets(self, timeout=10):
         """For command-line verification only; UI callers never wait for decoding."""
@@ -232,23 +269,16 @@ class PerformerFrameRenderer:
 
     def media_status(self):
         count=len(self._clips);total=len(CLIP_FILES)
-        if not self._library.ready.is_set():return f'人物动图：正在准备 {count}/{total}'
-        if count==total:return f'人物动图：{count}/{total} 已加载'
-        if not count:return f'人物动图：0/{total} · 当前显示原创哨兵，可导入人物素材'
-        return f'人物动图：{count}/{total} · 缺少的动作会显示原创哨兵'
+        if not self._library.ready.is_set():return f'本地动画：正在准备 {count}/{total}'
+        if count==total:return f'本地动画：{count}/{total} 已加载'
+        fallback='本地角色预览' if self._preview_poses else '原创哨兵'
+        if not count:return fallback+' · 可导入 GIF'
+        return f'本地动图 {count}/{total} · {fallback}补位'
 
     def configure(self, motions=None, phrases=None):
         self.motions = normalize_choices(motions, [row[0] for row in MOTIONS], DEFAULT_MOTIONS)
         self.phrases = normalize_choices(phrases, [row[0] for row in PHRASES], DEFAULT_PHRASES)
         self.program = Programme(self.definitions, self.motions, self.phrases)
-
-    @staticmethod
-    def status_text(observer, protected):
-        if protected:
-            return '内容已暂时隐藏'
-        if observer is None:
-            return '效果预览 · 相机未开启'
-        return '观察者画面 · 未开启内容遮挡'
 
     def _font(self, size, bold=False):
         size = max(8, int(size))
@@ -265,23 +295,6 @@ class PerformerFrameRenderer:
             else:
                 self._fonts[key] = ImageFont.load_default()
         return self._fonts[key]
-
-    @staticmethod
-    def _layout(size):
-        w, h = max(240, int(size[0])), max(160, int(size[1]))
-        s = min(w / 640, h / 400)
-        margin, gap = max(8, round(12*s)), max(8, round(12*s))
-        top, bottom = max(28, round(44*s)), max(18, round(24*s))
-        left_w = round((w - 2*margin - gap) * .52)
-        label_h = max(38, round(66*s))
-        card_top, card_bottom = top, h - bottom - label_h - max(5,round(10*s))
-        actor = (margin, card_top, margin + left_w, card_bottom)
-        observer = (margin + left_w + gap, card_top, w-margin, card_bottom)
-        return dict(size=(w,h), scale=s, margin=margin, gap=gap, top=top,
-                    bottom=bottom, actor=actor, observer=observer,
-                    actor_size=(actor[2]-actor[0], actor[3]-actor[1]),
-                    caption=(margin,card_bottom+max(5,round(10*s)),w-margin,h-bottom),
-                    label=(margin,card_bottom+max(5,round(10*s))))
 
     def _cache(self, key, value):
         old = self._scaled.pop(key, None)
@@ -316,9 +329,9 @@ class PerformerFrameRenderer:
         # at a scene boundary caused a visible pause, particularly after resize.
         self._scaled_frame(clip_id, 0, size)
 
-    def _round_image(self, target, picture, box, radius):
+    def _round_image(self, target, picture, box, radius, background=SOFT):
         x0,y0,x1,y1 = box
-        image = Image.new('RGB', (x1-x0, y1-y0), SOFT)
+        image = Image.new('RGB', (x1-x0, y1-y0), background)
         image.paste(picture, ((image.width-picture.width)//2, (image.height-picture.height)//2))
         mask = Image.new('L', image.size)
         ImageDraw.Draw(mask).rounded_rectangle((0,0,image.width-1,image.height-1), radius, fill=255)
@@ -331,13 +344,13 @@ class PerformerFrameRenderer:
         return canvas
 
     @staticmethod
-    def _standby_actor(size, elapsed):
+    def _standby_actor(size, elapsed, motion='patrol', background=SOFT):
         """Original geometric sentry when an optional local clip is unavailable.
 
         Pure UI drawing: no photograph, external asset or observer pixels.
         """
         w,h=size
-        image=Image.new('RGB',(w,h),SOFT)
+        image=Image.new('RGB',(w,h),background)
         draw=ImageDraw.Draw(image)
         tick=float(elapsed) if isinstance(elapsed,(float,int)) and math.isfinite(elapsed) else 0
         unit=min(w,h)
@@ -358,99 +371,150 @@ class PerformerFrameRenderer:
         draw.line((cx,cy-radius,cx,cy-radius-unit*.09),fill=ACCENT,width=max(2,round(unit*.012)))
         dot=unit*.025
         draw.ellipse((cx-dot,cy-radius-unit*.13-dot,cx+dot,cy-radius-unit*.13+dot),fill=ACCENT)
+        # Six programmes keep distinct motion beats without borrowing a
+        # photograph, likeness or recognisable third-party character pose.
+        pulse=math.sin(tick*3)
+        hand_y=cy+unit*.12
+        hand_x=cx+unit*.39
+        if motion in ('warning','megaphone','salute','heart'):
+            hand_y=cy-unit*(.23+.035*pulse)
+        elif motion in ('straight','combo','barrage'):
+            hand_x=cx+unit*(.37+.025*pulse)
+        arm_width=max(2,round(unit*.018))
+        draw.line((cx+radius*1.05,cy+unit*.08,hand_x,hand_y),fill=ACCENT,width=arm_width)
+        draw.ellipse((hand_x-unit*.035,hand_y-unit*.035,hand_x+unit*.035,hand_y+unit*.035),fill=ACCENT)
+        left_x=cx-unit*.39
+        left_y=cy+unit*(.10+.02*pulse)
+        draw.line((cx-radius*1.05,cy+unit*.08,left_x,left_y),fill=ACCENT,width=arm_width)
+        draw.ellipse((left_x-unit*.035,left_y-unit*.035,left_x+unit*.035,left_y+unit*.035),fill=ACCENT)
+        if motion in ('arms','frown'):
+            for side in (-1,1):
+                ex=cx+side*unit*.12
+                draw.line((ex-unit*.045,eye_y-unit*.085,ex+unit*.045,eye_y-unit*.085),
+                          fill=MUTED,width=max(1,round(unit*.012)))
+        if motion in ('straight','combo','barrage'):
+            shield=(cx-unit*.09,cy+unit*.16,cx+unit*.09,cy+unit*.35)
+            draw.rounded_rectangle(shield,radius=unit*.035,fill=PANEL,outline=ACCENT,width=arm_width)
+            draw.line((cx-unit*.04,cy+unit*.25,cx-unit*.005,cy+unit*.29,cx+unit*.055,cy+unit*.21),
+                      fill=ACCENT,width=arm_width)
         return image
 
-    def _base(self, layout, status, has_observer):
-        key = (layout['size'],status,has_observer)
-        if key in self._backgrounds:
-            self._backgrounds.move_to_end(key)
-            return self._backgrounds[key].copy()
-        w,h = layout['size']; s = layout['scale']; m = layout['margin']
-        image = Image.new('RGB',(w,h),BG); draw = ImageDraw.Draw(image)
-        draw.text((m,max(9,round(15*s))), '窥贼 · 窥屏监测', font=self._font(16*s,True), fill=TEXT)
-        status_font = self._font(10*s)
-        status_width = draw.textbbox((0,0),status,font=status_font)[2]
-        title_width=draw.textbbox((0,0),'窥贼 · 窥屏监测',font=self._font(16*s,True))[2]
-        status_in_footer=status_width>w-2*m-title_width-layout['gap']
-        if not status_in_footer:
-            draw.text((w-m-status_width,max(12,round(19*s))),status,font=status_font,fill=MUTED)
-        else:
-            draw.text((m,h-layout['bottom']+max(5,round(11*s))),status,font=status_font,fill=MUTED)
-        radius = max(8,round(12*s))
-        for box in (layout['actor'],layout['observer']):
-            draw.rounded_rectangle(box,radius,fill=SOFT,outline=BORDER,width=1)
-        ox0,oy0,ox1,oy1 = layout['observer']
-        if not has_observer:
-            cx,cy = (ox0+ox1)/2,(oy0+oy1)/2
-            # A geometric viewfinder conveys an empty scene without a fake face.
-            length,arm = max(18,round(29*s)),max(6,round(9*s))
-            for dx,dy in ((-1,-1),(1,-1),(-1,1),(1,1)):
-                x,y = cx+dx*length,cy-18*s+dy*length
-                draw.line((x,y,x-dx*arm,y),fill='#A9B4AA',width=max(1,round(2*s)))
-                draw.line((x,y,x,y-dy*arm),fill='#A9B4AA',width=max(1,round(2*s)))
-            text = '观察者画面'
-            font = self._font(14*s,True)
-            bounds = draw.textbbox((0,0),text,font=font)
-            draw.text((cx-(bounds[2]-bounds[0])/2,cy+28*s),text,font=font,fill=MUTED)
-            note = '预览不连接相机'
-            font = self._font(10*s); bounds = draw.textbbox((0,0),note,font=font)
-            draw.text((cx-(bounds[2]-bounds[0])/2,cy+50*s),note,font=font,fill=MUTED)
-        footer = 'Beta · 仅供娱乐'
-        footer_width=draw.textbbox((0,0),footer,font=status_font)[2]
-        if not status_in_footer or status_width+footer_width+layout['gap']<=w-2*m:
-            draw.text((w-m-footer_width,h-layout['bottom']+max(3,round(5*s))),footer,font=status_font,fill=MUTED)
-        self._backgrounds[key] = image
-        while len(self._backgrounds)>6:
-            self._backgrounds.popitem(last=False)
-        return image.copy()
+    @staticmethod
+    def _guard_layout(size):
+        """Centre the character above small copy, without visitor seats or counters."""
+        w,h=max(240,int(size[0])),max(160,int(size[1]))
+        scale=min(w/440,h/360)
+        margin=max(10,round(12*scale));gap=max(5,round(10*scale))
+        top=max(26,round(34*scale));bottom=max(34,round(36*scale))
+        copy_height=max(42,min(64,round(h*.28)),round(60*scale))
+        copy_bottom=h-bottom-gap;copy_top=copy_bottom-copy_height
+        body_top=top+gap;body_bottom=copy_top-gap
+        side=max(16,min(w-2*margin,body_bottom-body_top))
+        actor_x=(w-side)//2
+        actor_y=body_top+max(0,(body_bottom-body_top-side)//2)
+        return dict(size=(w,h),scale=scale,margin=margin,gap=gap,top=top,bottom=bottom,
+                    actor=(actor_x,actor_y,actor_x+side,actor_y+side),actor_size=(side,side),
+                    copy=(margin,copy_top,w-margin,copy_bottom),observers=(),
+                    button_reserved=max(64,round(100*scale)))
 
-    def render(self, observer, size, elapsed, protected=False):
-        layout = self._layout(size)
-        state = self.program.state(elapsed)
-        has_observer = observer is not None
-        status = self.status_text(observer, protected)
-        image = self._base(layout,status,has_observer)
-        s = layout['scale']; radius = max(8,round(12*s))
-        has_clip=state.clip in self._clips
-        if has_clip:
-            self._warm_clip(state.clip,layout['actor_size'])
-            clip = self._clips[state.clip]
-            frame = self._scaled_frame(state.clip,clip.index_at(state.local_ms),layout['actor_size'])
-            # A short dissolve softens programme cuts. It only blends the
-            # performer assets; current observer pixels are never delayed.
-            try:
-                clock = max(0,float(elapsed)) * 1000
-            except (ValueError,TypeError):
-                clock = 0
-            if state.step_ms < 100 and (state.step_index > 0 or clock >= self.program.duration_ms):
-                prior = self.program.state((clock-state.step_ms-.001)/1000)
+    def _preview_actor(self,size,elapsed,clip,background):
+        """Play the approved poses with subtle motion, without regenerating the face."""
+        index=PREVIEW_POSES.get(clip,1)
+        inner=(max(1,round(size[0]*.97)),max(1,round(size[1]*.97)))
+        key=('actor-preview',index,inner)
+        picture=self._scaled.get(key)
+        if picture is None:
+            picture=ImageOps.contain(self._preview_poses[index],inner,Image.Resampling.BILINEAR)
+            self._cache(key,picture)
+        else:
+            self._scaled.move_to_end(key)
+        tick=float(elapsed) if isinstance(elapsed,(float,int)) and math.isfinite(elapsed) else 0
+        offset=round(math.sin(tick*2)*max(1,min(size)*.008))
+        canvas=Image.new('RGB',size,background)
+        canvas.paste(picture,((size[0]-picture.width)//2,(size[1]-picture.height)//2+offset))
+        return canvas
+
+    def _paint_actor(self,image,layout,state,elapsed,background=SOFT):
+        """Share the same programme and imported clip timing in both layouts."""
+        size=layout['actor_size']
+        if state.clip in self._clips:
+            self._warm_clip(state.clip,size)
+            clip=self._clips[state.clip]
+            frame=self._scaled_frame(state.clip,clip.index_at(state.local_ms),size)
+            try:clock=max(0,float(elapsed))*1000
+            except (ValueError,TypeError):clock=0
+            if state.step_ms<100 and (state.step_index>0 or clock>=self.program.duration_ms):
+                prior=self.program.state((clock-state.step_ms-.001)/1000)
                 if prior.clip in self._clips:
-                    previous_clip = self._clips[prior.clip]
-                    previous_frame = self._scaled_frame(prior.clip,previous_clip.index_at(prior.local_ms),layout['actor_size'])
-                    frame = Image.blend(
-                        self._actor_canvas(previous_frame,layout['actor_size']),
-                        self._actor_canvas(frame,layout['actor_size']),
-                        min(1,state.step_ms/100),
-                    )
-            self._round_image(image,frame,layout['actor'],radius)
+                    previous_clip=self._clips[prior.clip]
+                    previous_frame=self._scaled_frame(prior.clip,previous_clip.index_at(prior.local_ms),size)
+                    frame=Image.blend(self._actor_canvas(previous_frame,size),self._actor_canvas(frame,size),
+                                      min(1,state.step_ms/100))
+        elif self._preview_poses:
+            frame=self._preview_actor(size,elapsed,state.clip,background)
         else:
-            self._round_image(image,self._standby_actor(layout['actor_size'],elapsed),layout['actor'],radius)
-        # The observer is converted and contained afresh. No cache key or stored
-        # object refers to the observer, so a later empty frame cannot retain it.
-        if has_observer:
-            if isinstance(observer,Image.Image):
-                portrait = observer.convert('RGB')
-            else:
-                portrait = Image.fromarray(observer).convert('RGB')
-            ox0,oy0,ox1,oy1 = layout['observer']
-            portrait = ImageOps.contain(portrait,(ox1-ox0,oy1-oy0),Image.Resampling.BILINEAR)
-            self._round_image(image,portrait,layout['observer'],radius)
-        draw = ImageDraw.Draw(image)
-        x0,y0,x1,y1=layout['caption']
-        font = self._font(max(18,32*s),True)
-        # At minimum size, fit the whole phrase rather than clipping its end.
-        max_width = x1-x0
-        while draw.textbbox((0,0),state.phrase,font=font)[2]>max_width and font.size>12:
-            font = self._font(font.size-1,True)
-        draw.text(((x0+x1)/2,(y0+y1)/2),state.phrase,font=font,fill=TEXT,anchor='mm')
+            frame=self._standby_actor(size,elapsed,state.clip,background=background)
+        self._round_image(image,frame,layout['actor'],max(8,round(12*layout['scale'])),background)
+
+    @staticmethod
+    def _guard_lines(draw,text,font,width,max_lines=None):
+        lines=[];line=''
+        for character in text:
+            candidate=line+character
+            if line and draw.textbbox((0,0),candidate,font=font)[2]>width:
+                lines.append(line);line=character
+            else:line=candidate
+        if line:lines.append(line)
+        if max_lines is not None and len(lines)>max_lines:
+            lines=lines[:max_lines]
+            while lines[-1] and draw.textbbox((0,0),lines[-1]+'…',font=font)[2]>width:
+                lines[-1]=lines[-1][:-1]
+            lines[-1]+='…'
+        return lines
+
+    def render_guard(self, size, elapsed, *, protected=False, preview=False, protection_pending=False):
+        layout=self._guard_layout(size);w,h=layout['size'];scale=layout['scale']
+        margin=layout['margin'];state=self.program.state(elapsed)
+        image=Image.new('RGB',(w,h),BG);draw=ImageDraw.Draw(image)
+        draw.rounded_rectangle((0,0,w-1,h-1),max(10,round(12*scale)),outline=BORDER,width=1)
+        header_font=self._font(max(11,round(12*scale)))
+        small_font=self._font(max(11,round(12*scale)))
+        secondary_font=self._font(max(11,round(11*scale)))
+        header='窥贼 · 守护者'
+        header_h=draw.textbbox((0,0),header,font=header_font)[3]
+        draw.text((margin,max(6,(layout['top']-header_h)//2)),header,font=header_font,fill=TEXT,anchor='lt')
+        draw.line((0,layout['top'],w,layout['top']),fill=BORDER,width=1)
+        self._paint_actor(image,layout,state,elapsed,background=BG)
+        status=('效果预览' if preview else '屏幕保护已启动' if protected else
+                '保护未完成' if protection_pending else '仅提醒 · 未遮挡')
+        x0,y0,x1,y1=layout['copy'];width=x1-x0
+        line_h=max(small_font.size+3,round(small_font.size*1.4))
+        secondary_h=max(secondary_font.size+3,round(secondary_font.size*1.4))
+        gap=max(4,round(5*scale))
+        request_text=('请检查所选窗口。' if protection_pending and not protected and not preview
+                      else '请停止观看此屏幕，想看先问我。')
+        request=self._guard_lines(draw,request_text,small_font,width)
+        available=y1-y0-line_h-gap-len(request)*line_h-gap
+        phrase_lines=max(0,min(2,available//secondary_h))
+        embedded_caption=state.clip in self._clips and self._clips[state.clip].has_caption
+        phrase=self._guard_lines(draw,state.phrase,secondary_font,width,phrase_lines) if phrase_lines and not embedded_caption else []
+        height=line_h+gap+len(request)*line_h+(gap+len(phrase)*secondary_h if phrase else 0)
+        y=y0+max(0,(y1-y0-height)//2)
+        centre=(x0+x1)/2
+        draw.text((centre,y),status,font=small_font,fill=ACCENT if protected and not preview else MUTED,anchor='mt')
+        y+=line_h+gap
+        for line in request:
+            draw.text((centre,y),line,font=small_font,fill=TEXT,anchor='mt');y+=line_h
+        if phrase:
+            y+=gap
+            for line in phrase:
+                draw.text((centre,y),line,font=secondary_font,fill=MUTED,anchor='mt');y+=secondary_h
+        footer='本机处理 · 不保存照片或录像'
+        footer_width=w-2*margin-layout['button_reserved']-layout['gap']
+        if draw.textbbox((0,0),footer,font=secondary_font)[2]>footer_width:
+            footer='本机处理 · 不保存影像'
+        footer_y=h-layout['bottom'];draw.line((0,footer_y,w,footer_y),fill=BORDER,width=1)
+        footer_h=draw.textbbox((0,0),footer,font=secondary_font)[3]
+        draw.text((margin,footer_y+max(4,(layout['bottom']-footer_h)//2)),footer,font=secondary_font,fill=MUTED,anchor='lt')
         return image
+

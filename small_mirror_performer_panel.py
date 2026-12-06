@@ -15,7 +15,7 @@ class PerformerPanel:
     def __init__(self, app, asset_dir):
         self.app = app
         self.window = tk.Toplevel(app.root)
-        self.window.title('窥贼 · 动作与台词')
+        self.window.title('窥贼 · 动画与台词')
         scale = min(1.5,max(.8,getattr(app,'ui_scale',1)))
         width = min(round(980*scale), self.window.winfo_screenwidth()-70)
         height = min(round(620*scale), self.window.winfo_screenheight()-100)
@@ -37,8 +37,8 @@ class PerformerPanel:
         self.renderer = PerformerFrameRenderer(asset_dir,selected,styles,background=True)
         outer = ttk.Frame(self.window,padding=20)
         outer.pack(fill='both',expand=True)
-        ttk.Label(outer,text='动作与台词',font=('Microsoft YaHei UI',17,'bold')).pack(anchor='w')
-        ttk.Label(outer,text='选择喜欢的节目，检测到持续围观时轮流播放。',foreground=MUTED).pack(anchor='w',pady=(6,18))
+        ttk.Label(outer,text='动画与台词',font=('Microsoft YaHei UI',17,'bold')).pack(anchor='w')
+        ttk.Label(outer,text='选择喜欢的节目，检测提醒期间轮流播放。\n使用内置守护者，也可导入有权使用的本地 GIF。',foreground=MUTED).pack(anchor='w',pady=(6,18))
         content = ttk.Frame(outer)
         content.pack(fill='both',expand=True)
         controls = ttk.Frame(content,width=210)
@@ -52,7 +52,8 @@ class PerformerPanel:
             ttk.Checkbutton(row,text=label,variable=variable).pack(side='left')
             ttk.Button(row,text='试看',width=4,command=lambda value=motion:self.preview(value)).pack(side='right',padx=(8,0))
         ttk.Separator(controls).pack(fill='x',pady=14)
-        ttk.Label(controls,text='台词口味',font=('Microsoft YaHei UI',11,'bold')).pack(anchor='w',pady=(0,6))
+        ttk.Label(controls,text='台词口味（导入素材）',font=('Microsoft YaHei UI',11,'bold')).pack(anchor='w',pady=(0,6))
+        ttk.Label(controls,text='内置动图自带固定气泡',foreground=MUTED).pack(anchor='w',pady=(0,4))
         for style,label,_group,_moods in PHRASES:
             variable = tk.BooleanVar(value=style in styles)
             self.phrase_vars[style] = variable
@@ -99,7 +100,7 @@ class PerformerPanel:
             return
         width,height = max(240,self.canvas.winfo_width()),max(160,self.canvas.winfo_height())
         elapsed = time.monotonic()-self.started_at if self.playing else self.elapsed
-        picture = self.renderer.render(None,(width,height),elapsed,protected=False)
+        picture = self.renderer.render_guard((width,height),elapsed,preview=True)
         self.image = ImageTk.PhotoImage(picture,master=self.window)
         self.canvas.coords(self.canvas_item,width/2,height/2)
         self.canvas.itemconfigure(self.canvas_item,image=self.image)

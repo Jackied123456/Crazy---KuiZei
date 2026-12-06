@@ -9,10 +9,14 @@ from unittest import mock
 import small_mirror_core as core
 
 
+def face_row(x,y,w,h,score=.9):
+    return [x,y,w,h,x+.30*w,y+.35*h,x+.70*w,y+.35*h,
+            x+.50*w,y+.55*h,x+.35*w,y+.78*h,x+.65*w,y+.78*h,score]
+
+
 class GeometryTests(unittest.TestCase):
     def test_exclusions_override_detection_areas_and_choose_observer(self):
-        rows = [[40, 30, 40, 40] + [0]*10 + [.99],
-                [140, 30, 20, 20] + [0]*10 + [.85]]
+        rows = [face_row(40,30,40,40,.99),face_row(140,30,20,20,.85)]
         excluded = [(0, 0, .5, 1)]
         result = core._interpret_faces(rows, 200, 100, [(0, 0, 1, 1)], exclusions=excluded)
         self.assertEqual(result.face, (140, 30, 20, 20))
@@ -69,15 +73,15 @@ class GeometryTests(unittest.TestCase):
         self.assertTrue(20 <= eye[0] < eye[2] <= 80 and 10 <= eye[1] < eye[3] <= 90)
 
     def test_confidence_size_and_scale(self):
-        rows = [[20, 20, 20, 20] + [0] * 10 + [.60]]
+        rows = [face_row(20,20,20,20,.60)]
         high = core._interpret_faces(rows, 200, 200, [(0, 0, 1, 1)], "高", 2, 2)
         standard = core._interpret_faces(rows, 200, 200, [(0, 0, 1, 1)], "标准", 2, 2)
         self.assertEqual(high.face, (40, 40, 40, 40))
         self.assertIsNone(standard.face)
         self.assertFalse(standard.faces[0]["accepted"])
-        rows = [[10, 10, 11, 11] + [0] * 10 + [.99]]
+        rows = [face_row(10,10,11,11,.99)]
         self.assertIsNone(core._interpret_faces(rows, 100, 100, [(0, 0, 1, 1)]).face)
-        rows[0][2:4] = [12, 12]
+        rows = [face_row(10,10,12,12,.99)]
         self.assertIsNotNone(core._interpret_faces(rows, 100, 100, [(0, 0, 1, 1)]).face)
 
     def test_configure_and_stop_do_not_open_camera(self):
@@ -88,6 +92,118 @@ class GeometryTests(unittest.TestCase):
         worker.stop()
         self.assertTrue(worker.stop_event.is_set())
         self.assertIsNone(worker.latest().frame)
+
+    def test_landmark_geometry_rejects_texture_candidates_but_allows_roll(self):
+        good=face_row(20,20,80,100)
+        self.assertTrue(core.face_landmark_quality(good)[0])
+        self.assertFalse(core.face_landmark_quality([20,20,80,100]+[0]*10+[.99])[0])
+        for position,value in ((4,math.nan),(8,160),(9,21),(12,good[10]),(13,good[11])):
+            invalid=good.copy();invalid[position]=value
+            if position in (12,13):
+                invalid[12:14]=invalid[10:12]
+            self.assertFalse(core.face_landmark_quality(invalid)[0])
+        # Rotate the complete landmark constellation without changing its
+        # proportions. Roll is valid geometry, unlike collinear ghost points.
+        angle=.35;c,s=math.cos(angle),math.sin(angle)
+        rolled=good.copy()
+        for index in range(4,14,2):
+            px,py=good[index]-60,good[index+1]-70
+            rolled[index],rolled[index+1]=60+c*px-s*py,70+s*px+c*py
+        self.assertTrue(core.face_landmark_quality(rolled)[0])
+
+    def test_suspected_face_retains_preview_evidence_without_trigger_permission(self):
+        malformed=[20,20,80,100]+[0]*10+[.99]
+        result=core._interpret_faces([malformed],200,200,[(0,0,1,1)])
+        item=result.faces[0]
+        self.assertTrue(item['detection_accepted'])
+        self.assertFalse(item['face_confirmed']);self.assertFalse(item['accepted'])
+        self.assertTrue(item['face_quality_reason']);self.assertIsNone(result.face)
+        item['identity']='other'
+        core.classify_faces(result,[(0,0,1,1)],True)
+        self.assertFalse(item['protection_candidate']);self.assertIsNone(result.face)
+
+    def test_uncertain_identity_cannot_start_protection_even_with_confirmed_face(self):
+        faces=[]
+        for i,role in enumerate(('owner','uncertain','other')):
+            item=core._interpret_faces([face_row(20+i*50,20,30,40)],200,100,[(0,0,1,1)]).faces[0]
+            item['identity']=role;faces.append(item)
+        result=core.classify_faces(core.DetectionResult(faces=faces),[(0,0,1,1)],True)
+        self.assertEqual([item['protection_candidate'] for item in faces],[False,False,True])
+        self.assertEqual(result.face,faces[-1]['bbox'])
+        self.assertNotIn('先保护',faces[1]['reason'])
+
+    def test_duplicate_merge_uses_landmarks_to_preserve_adjacent_real_heads(self):
+        first=face_row(40,20,80,100,.9)
+        adjacent=face_row(75,20,80,100,.85)
+        self.assertGreater(core._row_overlap(first,adjacent)[0],.30)
+        self.assertEqual(len(core.YuNetDetector.merge_rows([first,adjacent])),2)
+        duplicate=face_row(41,21,80,100,.95)
+        self.assertEqual(len(core.YuNetDetector.merge_rows([first,duplicate])),1)
+        nested=first.copy();nested[:4]=[0,-40,160,200];nested[-1]=.8
+        self.assertLess(core._row_overlap(first,nested)[0],.30)
+        self.assertTrue(core.same_face_rows(first,nested))
+        self.assertEqual(len(core.YuNetDetector.merge_rows([first,nested])),1)
+
+
+class FaceConfirmationTests(unittest.TestCase):
+    def setUp(self):
+        import numpy as np
+        if core.cv2 is None:core.load_dependencies()
+        self.frame=np.zeros((300,400,3),dtype=np.uint8)
+        self.rois=[(0,0,1,1)]
+
+    def detector(self,outputs):
+        detector=core.YuNetDetector.__new__(core.YuNetDetector)
+        detector.detector=mock.Mock()
+        detector.detector.detect.side_effect=[(None,rows) for rows in outputs]
+        detector.zoom_cursor=0;detector.focus_tile=None;detector.focus_seen=-1e9
+        return detector
+
+    def test_strong_native_face_keeps_fast_path(self):
+        detector=self.detector([[face_row(100,80,40,50,.95)]])
+        with mock.patch.object(detector,'zoom_tiles',return_value=[]),mock.patch.object(detector,'confirm_candidate') as review:
+            result=detector.detect(self.frame,self.rois)
+        self.assertTrue(result.faces[0]['face_confirmed']);review.assert_not_called()
+        self.assertEqual(result.faces[0]['detection_source'],'frame')
+
+    def test_weak_or_tiny_native_face_requires_successful_context_recheck(self):
+        for row in (face_row(100,80,40,50,.60),face_row(100,80,20,25,.95)):
+            for passed in (False,True):
+                detector=self.detector([[row]])
+                with mock.patch.object(detector,'zoom_tiles',return_value=[]),mock.patch.object(detector,'confirm_candidate',return_value=passed) as review:
+                    result=detector.detect(self.frame,self.rois)
+                review.assert_called_once()
+                self.assertEqual(result.faces[0]['face_confirmed'],passed)
+                self.assertEqual(result.face is not None,passed)
+
+    def test_zoom_only_small_face_is_retained_after_recheck(self):
+        # A 400x300 search tile is enlarged 2x. Native 20x25 remains eligible,
+        # without requiring the full-frame pass to have detected that face.
+        detector=self.detector([None,[face_row(200,160,40,50,.95)]])
+        with mock.patch.object(detector,'zoom_tiles',return_value=[(0,0,400,300)]),mock.patch.object(detector,'confirm_candidate',return_value=True) as review:
+            result=detector.detect(self.frame,self.rois)
+        self.assertEqual(result.face,(100,80,20,25));review.assert_called_once()
+        self.assertEqual(result.faces[0]['detection_source'],'tile')
+
+    def test_context_recheck_requires_same_location_and_valid_landmarks(self):
+        candidate=core._interpret_faces([face_row(100,80,20,25,.65)],400,300,self.rois).faces[0]
+        # Review crop bounds are (62,44,158,141), resized threefold.
+        review_row=face_row(114,108,60,75,.95)
+        for row,expected in ((review_row,True),(face_row(12,12,60,75,.95),False),
+                             ([114,108,60,75]+[0]*10+[.99],False),
+                             (face_row(114,108,60,75,.6),False)):
+            detector=self.detector([[row]])
+            self.assertEqual(detector.confirm_candidate(self.frame,candidate,'高'),expected)
+        self.assertFalse(self.frame.any())
+
+    def test_recheck_budget_is_bounded_and_failure_is_not_positive_evidence(self):
+        rows=[face_row(10+i*45,20,25,30,.65) for i in range(7)]
+        detector=self.detector([rows])
+        with mock.patch.object(detector,'zoom_tiles',return_value=[]),mock.patch.object(detector,'confirm_candidate',side_effect=RuntimeError('review unavailable')) as review:
+            result=detector.detect(self.frame,self.rois)
+        self.assertEqual(review.call_count,core.MAX_FACE_RECHECKS)
+        self.assertIsNone(result.face)
+        self.assertTrue(all(not item['face_confirmed'] for item in result.faces))
 
 
 def real_model_checks(sample_path=None):
@@ -195,7 +311,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--sample-path")
     args = parser.parse_args()
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(GeometryTests)
+    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case)
+                               for case in (GeometryTests,FaceConfirmationTests))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful():
         raise SystemExit(1)

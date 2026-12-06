@@ -28,11 +28,11 @@ class MediaTests(unittest.TestCase):
         # A media-free fixture keeps missing/partial-pack tests independent of
         # whether this checkout also contains the 12 optional build inputs.
         self.builtin=self.root/'builtin';self.builtin.mkdir()
-        shutil.copyfile(Path(__file__).parent/'assets/yaoshui/programs.json',self.builtin/'programs.json')
+        shutil.copyfile(Path(__file__).parent/'assets/guardian/programs.json',self.builtin/'programs.json')
         builtin=patch('small_mirror_performer.builtin_asset_dir',return_value=self.builtin)
         builtin.start();self.addCleanup(builtin.stop)
 
-    def test_portable_pack_uses_only_matching_programme_and_can_be_disabled(self):
+    def test_preview_never_auto_activates_a_sidecar_but_accepts_explicit_import(self):
         sidecar=self.root/'Crazy-local-media';sidecar.mkdir()
         (sidecar/'patrol.gif').write_bytes(gif())
         config=sidecar/'programs.json'
@@ -40,7 +40,7 @@ class MediaTests(unittest.TestCase):
         executable=self.root/'Crazy.exe'
         self.assertEqual(media.portable_media_dir(self.builtin,executable),sidecar)
         with patch.object(media,'portable_media_dir',return_value=sidecar):
-            self.assertEqual(media.media_dir(self.data,self.builtin),sidecar)
+            self.assertEqual(media.media_dir(self.data,self.builtin),self.builtin)
             media.clear_packs(self.data,disable_portable=True)
             self.assertEqual(media.media_dir(self.data,self.builtin),self.builtin)
             (self.source/'patrol.gif').write_bytes(gif())
@@ -62,9 +62,10 @@ class MediaTests(unittest.TestCase):
         self.assertIn('12/12 已加载',renderer.media_status())
 
     def test_missing_assets_are_visible_in_status(self):
-        renderer=PerformerFrameRenderer(self.builtin)
-        self.assertIn('0/12',renderer.media_status())
+        with patch('small_mirror_performer._load_preview_actor',return_value=()), patch('small_mirror_performer.preview_gif_dir',return_value=self.root/'missing'):
+            renderer=PerformerFrameRenderer(self.builtin)
         self.assertIn('原创哨兵',renderer.media_status())
+        self.assertIn('可导入 GIF',renderer.media_status())
 
     def test_import_known_slots_and_ignore_unrelated_files_and_config(self):
         (self.source/'patrol.gif').write_bytes(gif())
@@ -76,8 +77,10 @@ class MediaTests(unittest.TestCase):
         self.assertEqual({p.name for p in selected.iterdir()},{'patrol.gif','programs.json'})
         self.assertEqual((selected/'programs.json').read_bytes(),(self.builtin/'programs.json').read_bytes())
         renderer=PerformerFrameRenderer(selected)
-        self.assertEqual(len(renderer._clips),1)
-        self.assertEqual(renderer.render(None,(640,400),.1).size,(640,400))
+        self.assertEqual(len(renderer._clips),12)
+        self.assertFalse(renderer._clips['patrol'].has_caption)
+        self.assertTrue(renderer._clips['warning'].has_caption)
+        self.assertEqual(renderer.render_guard((640,400),.1).size,(640,400))
 
     def test_failed_reimport_preserves_prior_pointer_and_rolls_back(self):
         (self.source/'patrol.gif').write_bytes(gif())

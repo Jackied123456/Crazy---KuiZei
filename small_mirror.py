@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Local observer mirror. Camera requires a click; optional clips stay on this PC."""
+"""Local screen protection with an animated guardian."""
 from __future__ import annotations
 
 import argparse
@@ -18,17 +18,17 @@ import threading
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from datetime import datetime
+from PIL import ImageDraw
 
 import small_mirror_core as core
 from small_mirror_brand import PRODUCT_TITLE,PRODUCT_CN,VERSION_LABEL
 from event_stats_v4 import EventSessionGate, StatsStore, StatsDataError
 from small_mirror_shell import NativeTray, GlobalHotkey, configure_floating_window
-from small_mirror_identity import OwnerStore, POSES
-from small_mirror_effects import EFFECTS,deform,draw_bugs
-from small_mirror_attention import facing_screen, face_pose, FacingTimer
+from small_mirror_identity import OwnerStore, POSES, OWNER_SCORE, similarity
+from small_mirror_effects import draw_bugs
+from small_mirror_attention import facing_screen, face_pose, FacingTimer, ObserverGroup
 from small_mirror_protection import ProtectionPolicy
-from small_mirror_recording import EventRecorder
-from small_mirror_panels import WindowPicker,RecordingsPanel,CoverSnooze
+from small_mirror_panels import WindowPicker,CoverSnooze
 from small_mirror_performer import (PerformerFrameRenderer, MOTIONS, PHRASES, DEFAULT_MOTIONS,
     DEFAULT_PHRASES, normalize_choices, forget_media_libraries)
 from small_mirror_performer_panel import PerformerPanel
@@ -36,13 +36,11 @@ from small_mirror_media import media_dir, import_pack, clear_packs
 
 
 DEMO_SECONDS = math.inf
-HEAD_SIZES = {'适中 320×240': (320, 240), '明显 360×280': (360, 280), '大号 480×360': (480, 360)}
-PERFORMER_SIZES = {'相框 560×340': (560, 340), '大相框 640×400': (640, 400)}
-FRAME_STYLES = ('动态相框', '普通特写')
+GUARD_SIZES = {'紧凑 400×340': (400, 340), '标准 440×360': (440, 360)}
 
 
 def performer_asset_dir():
-    return Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent)) / 'assets' / 'yaoshui'
+    return Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent)) / 'assets' / 'guardian'
 
 
 def local_now():
@@ -50,7 +48,7 @@ def local_now():
 
 
 def default_data_dir():
-    return Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'Crazy' / 'PublicBeta'
+    return Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'Crazy' / 'Release'
 
 
 class SingleInstance:
@@ -167,6 +165,7 @@ class PrivacyApp:
         self.owner_window = None
         self.owner_preview=None;self.owner_preview_image=None;self.owner_preview_map=None
         self.owner_candidate=None;self.owner_verifying=False
+        self.owner_supplement=False
         self.enrolling = False
         self.enroll_selected = False
         self.pending_owner_samples=None;self.owner_verified=False
@@ -207,6 +206,8 @@ class PrivacyApp:
         self.bar_image = None
         self.bar_shown = False
         self.bar_until = 0.0
+        self.guard_snooze_until=0.0
+        self.guard_restore_button=None
         self.demo_bar = False
         self.performer_renderer = None
         self.performer_panel = None
@@ -225,9 +226,7 @@ class PrivacyApp:
         self.cover_policy=ProtectionPolicy();self.cover_notice=None;self.test_cover_until=0.;self.bar_needs_raise=False
         self.coverage_errors=[];self.coverage_expected=0;self.coverage_checked=0
         self.protected_windows=[];self.protected_masks={}
-        self.window_api=None;self.window_picker=None;self.recordings_panel=None
-        self.recorder=EventRecorder(self.data_dir/'recordings',core.cv2)
-        self.record_serial=-1
+        self.window_api=None;self.window_picker=None
         self.protect_regions = self.config.get('protect_regions', [])
         self.selector = None
         self.stats_window = None
@@ -237,29 +236,28 @@ class PrivacyApp:
         self.camera_index = tk.StringVar(value=str(self.config.get('camera_index', 0)))
         self.sensitivity = tk.StringVar(value=self.config.get('sensitivity', '高'))
         self.resolution = tk.StringVar(value=self.config.get('resolution', '1280×720'))
-        self.frame_style = tk.StringVar(value=self.config.get('frame_style', FRAME_STYLES[0]))
-        self.display_size = tk.StringVar(value=self.config.get('display_size', '相框 560×340'))
+        self.display_size = tk.StringVar(value=self.config.get('display_size', next(iter(GUARD_SIZES))))
         self.debug = tk.BooleanVar(value=bool(self.config.get('debug', False)))
-        self.effect=tk.StringVar(value=self.config.get('effect',EFFECTS[0]))
         self.bugs=tk.StringVar(value=self.config.get('bugs','关闭'))
-        self.record_enabled=tk.BooleanVar(value=bool(self.config.get('record_enabled',False)))
+        self.camera_notice_accepted=False
         self.attention_required=tk.BooleanVar(value=bool(self.config.get('attention_required',True)))
         self.preview_enabled=tk.BooleanVar(value=False)
         self.owner_summary=tk.StringVar(value='本人：已录入' if self.owner_samples else '本人：还没录入')
-        self.record_summary=tk.StringVar(value='录像：已开启' if self.record_enabled.get() else '录像：关闭')
-        self.record_indicator=tk.StringVar(value='')
-        self.media_status=tk.StringVar(value='人物动图：正在准备…')
+        self.privacy_summary=tk.StringVar(value='本机处理 · 不上传摄像头画面 · 不录像')
+        self.media_status=tk.StringVar(value='守护者：准备中…')
         self.protection_summary=tk.StringVar(value='待开启 · 先认识你，再选择保护窗口')
         self.attention_since=None;self.attention_target=None;self.attention_hits=0;self.attention_serial=-1
         self.facing_timer=FacingTimer()
+        self.observer_group=ObserverGroup();self.observer_slots=[];self.observer_packet_serial=None
         self.session_gate = self.new_session_gate()
         self.protection_gate=EventSessionGate(threshold=.3,min_hits=2)
         self.protection_serial=-1
-        self.sensitive = tk.BooleanVar(value=False)
+        self.auto_cover_preference=self.config.get('auto_cover_enabled',True)
+        self.sensitive = tk.BooleanVar(value=bool(self.auto_cover_preference and self.valid_protect_region()))
         self.status_var = tk.StringVar(value='已暂停')
         self.detail_var = tk.StringVar(value='点击开始保护；首次使用会带你录入本人。动画预览在设置里。')
         self.region_var = tk.StringVar(value='保护区 0 个')
-        self.detector_var = tk.StringVar(value='相机关闭 · 高灵敏度 · 完整头部特写')
+        self.detector_var = tk.StringVar(value='相机关闭 · 本机检测与本人核对')
         self.root.title(PRODUCT_TITLE+' · '+VERSION_LABEL)
         window_height = min(round(720*self.ui_scale), max(500, self.root.winfo_screenheight()-80))
         window_width = min(round(960*self.ui_scale), max(680, self.root.winfo_screenwidth()-60))
@@ -322,18 +320,15 @@ class PrivacyApp:
                 data['sensitivity'] = '高'
             if data.get('resolution') not in ('1280×720', '1920×1080', '1280×960'):
                 data['resolution'] = '1280×720'
-            if data.get('frame_style') not in FRAME_STYLES:data['frame_style']=FRAME_STYLES[0]
             data['performer_motions']=normalize_choices(data.get('performer_motions'),[row[0] for row in MOTIONS],DEFAULT_MOTIONS)
             data['performer_phrases']=normalize_choices(data.get('performer_phrases'),[row[0] for row in PHRASES],DEFAULT_PHRASES)
-            if data.get('display_size') not in {**HEAD_SIZES, **PERFORMER_SIZES}:
-                data['display_size'] = '明显 360×280'
-            if data['frame_style']==FRAME_STYLES[0] and data['display_size'] not in PERFORMER_SIZES:
-                data['display_size']='相框 560×340'
-            if data['frame_style']==FRAME_STYLES[0] and 'bar_size' in data and (data['bar_size'][0]<420 or data['bar_size'][1]<260):
+            if data.get('display_size') not in GUARD_SIZES:data['display_size']=next(iter(GUARD_SIZES))
+            if 'bar_size' in data and (data['bar_size'][0]<280 or data['bar_size'][1]<280):
                 data.pop('bar_size')
-            if data.get('effect') not in EFFECTS:data['effect']=EFFECTS[0]
-            if data.get('bugs') not in ('关闭','特写里','保护遮罩上'):data['bugs']='关闭'
-            data['record_enabled']=data.get('record_enabled') is True
+            if data.get('bugs') not in ('关闭','保护遮罩上'):data['bugs']='关闭'
+            for obsolete in ('record_enabled','frame_style','effect','live_faces_enabled','live_faces_confirmed'):
+                data.pop(obsolete,None)
+            if type(data.get('auto_cover_enabled')) is not bool:data['auto_cover_enabled']=True
             if type(data.get('attention_required')) is not bool:data['attention_required']=True
             if type(data.get('camera_index')) is not int or not 0 <= data['camera_index'] <= 10:
                 data['camera_index'] = 0
@@ -352,8 +347,9 @@ class PrivacyApp:
                     sensitivity=self.sensitivity.get(), resolution=self.resolution.get(),
                     display_size=self.display_size.get(), bar_position=self.bar_position,
                     protect_regions=self.protect_regions, debug=self.debug.get(),bar_size=self.custom_bar_size,
-                    effect=self.effect.get(),bugs=self.bugs.get(),record_enabled=self.record_enabled.get(),
-                    attention_required=self.attention_required.get(),frame_style=self.frame_style.get(),
+                    bugs=self.bugs.get(),
+                    auto_cover_enabled=bool(getattr(self,'auto_cover_preference',self.sensitive.get())),
+                    attention_required=self.attention_required.get(),
                     performer_motions=getattr(self,'performer_motions',list(DEFAULT_MOTIONS)),
                     performer_phrases=getattr(self,'performer_phrases',list(DEFAULT_PHRASES)))
         try:
@@ -392,10 +388,12 @@ class PrivacyApp:
 
     def open_preferences(self, page='显示'):
         if self.preferences_window is not None and self.preferences_window.winfo_exists():
-            if page == '保护':
+            if page == '显示':self.preferences_tabs.select(0)
+            elif page == '保护':
                 self.preferences_tabs.select(2)
             elif page == '相机':self.preferences_tabs.select(1)
             elif page == '动画':self.preferences_tabs.select(3)
+            elif page == '使用说明':self.preferences_tabs.select(4)
             self.preferences_window.lift()
             return
         window = tk.Toplevel(self.root)
@@ -413,33 +411,28 @@ class PrivacyApp:
         camera = ttk.Frame(tabs, padding=18)
         protection = ttk.Frame(tabs, padding=18)
         performer = ttk.Frame(tabs,padding=18)
-        for frame, label in ((display,'显示'),(camera,'相机'),(protection,'保护'),(performer,'动画与台词')):
+        usage = ttk.Frame(tabs,padding=18)
+        for frame, label in ((display,'显示'),(camera,'相机'),(protection,'保护'),(performer,'动画与台词'),(usage,'使用说明')):
             tabs.add(frame, text=label)
-        frame_row=ttk.Frame(display);frame_row.pack(fill='x',pady=(0,12))
-        ttk.Label(frame_row,text='显示方式').pack(side='left',padx=(0,10))
-        style_picker=ttk.Combobox(frame_row,textvariable=self.frame_style,values=FRAME_STYLES,state='readonly',width=16)
-        style_picker.pack(side='left',padx=(0,10));style_picker.bind('<<ComboboxSelected>>',lambda _e:self.frame_style_changed())
         size_row = ttk.Frame(display);size_row.pack(fill='x', pady=(0, 14))
         ttk.Label(size_row, text='画面大小').pack(side='left', padx=(0, 10))
         picker = ttk.Combobox(size_row, textvariable=self.display_size, state='readonly',
-                              values=tuple(PERFORMER_SIZES if self.using_performer() else HEAD_SIZES), width=16)
+                              values=tuple(GUARD_SIZES), width=16)
         self.size_picker=picker
         picker.pack(side='left', padx=(0, 10))
         picker.bind('<<ComboboxSelected>>', lambda _e:self.change_crop())
-        ttk.Button(size_row, text='相框位置与大小', command=self.adjust_bar).pack(side='left')
+        ttk.Button(size_row, text='提醒位置与大小', command=self.adjust_bar).pack(side='left')
         effects_row=ttk.Frame(display);effects_row.pack(fill='x',pady=(0,12))
-        ttk.Label(effects_row,text='回敬效果').pack(side='left',padx=(0,10))
-        effects_picker=ttk.Combobox(effects_row,textvariable=self.effect,values=EFFECTS,state='readonly',width=14)
-        effects_picker.pack(side='left',padx=(0,14));effects_picker.bind('<<ComboboxSelected>>',lambda _e:self.save_config())
         ttk.Label(effects_row,text='小虫子').pack(side='left',padx=(0,8))
-        bugs_picker=ttk.Combobox(effects_row,textvariable=self.bugs,values=('关闭','特写里','保护遮罩上'),state='readonly',width=12)
+        bugs_picker=ttk.Combobox(effects_row,textvariable=self.bugs,values=('关闭','保护遮罩上'),state='readonly',width=12)
+        self.bugs_picker=bugs_picker
         bugs_picker.pack(side='left');bugs_picker.bind('<<ComboboxSelected>>',lambda _e:self.save_config())
-        ttk.Checkbutton(display,text='面朝屏幕约 1 秒后遮挡、回敬和录像（近似判断）',variable=self.attention_required,
+        ttk.Checkbutton(display,text='面朝屏幕约 1 秒后触发提醒与保护（近似判断）',variable=self.attention_required,
                         command=self.update_settings).pack(anchor='w',pady=(0,12))
         ttk.Checkbutton(display, text='检测诊断（高级）', variable=self.debug,
                         command=self.save_config).pack(anchor='w', pady=(0, 14))
-        ttk.Label(display, text='检测到观察者时持续显示；离开画面后收起。',
-                  foreground=self.MUTED).pack(anchor='w', pady=(18,0))
+        ttk.Label(display, text='提醒窗口只显示守护者动画和保护状态。',
+                  foreground=self.MUTED,wraplength=520*self.ui_scale).pack(anchor='w', pady=(18,0))
         ttk.Label(display,text='调整时可拖动边缘缩放，双击完成。',foreground=self.MUTED).pack(anchor='w',pady=(8,0))
         row = ttk.Frame(camera);row.pack(fill='x', pady=(0, 14))
         ttk.Label(row, text='相机').pack(side='left', padx=(0, 10))
@@ -465,11 +458,11 @@ class PrivacyApp:
             ttk.Button(row3,text=label,command=callback).pack(side='left',padx=(0,8))
         ttk.Label(protection,textvariable=self.region_var,foreground=self.MUTED).pack(anchor='w')
         ttk.Label(protection,text='Ctrl+Alt+H 同时遮挡／恢复全部保护区。',foreground=self.MUTED).pack(anchor='w',pady=(14,0))
-        ttk.Label(protection,text='测测试遮挡、立即遮挡与自动遮挡开关已集中在首页“保护窗口”。',
+        ttk.Label(protection,text='测试遮挡、立即遮挡与自动遮挡开关都在首页“保护窗口”。',
                   foreground=self.MUTED,wraplength=520*self.ui_scale).pack(anchor='w',pady=(14,0))
         ttk.Label(protection,textvariable=self.protection_summary,foreground=self.MUTED,wraplength=520*self.ui_scale).pack(anchor='w',pady=(12,0))
         ttk.Label(performer,text='动画与台词',font=('Microsoft YaHei UI',16,'bold')).pack(anchor='w')
-        ttk.Label(performer,text='看看触发后的相框。预览不会遮挡窗口、计次或录像。',foreground=self.MUTED,wraplength=520*self.ui_scale).pack(anchor='w',pady=(8,10))
+        ttk.Label(performer,text='预览守护者提醒，不启动相机、不遮挡窗口、不计次。',foreground=self.MUTED,wraplength=520*self.ui_scale).pack(anchor='w',pady=(8,10))
         ttk.Label(performer,textvariable=self.media_status,foreground=self.ACCENT,wraplength=520*self.ui_scale).pack(anchor='w',pady=(0,10))
         self.performer_preview_button=ttk.Button(performer,text='预览动画',command=self.preview_performer)
         self.performer_preview_button.pack(anchor='w',pady=(0,12))
@@ -477,11 +470,18 @@ class PrivacyApp:
         row=ttk.Frame(performer);row.pack(anchor='w',pady=(10,0))
         ttk.Button(row,text='导入本地动图',command=self.import_local_media).pack(side='left',padx=(0,8))
         ttk.Button(row,text='删除导入素材',command=self.remove_local_media).pack(side='left')
-        ttk.Label(performer,text='有内置人物素材时自动使用；缺少素材时显示原创哨兵。\n6 组节目、3 种台词风格，默认静音。',foreground=self.MUTED,wraplength=520*self.ui_scale).pack(anchor='w',pady=(10,0))
+        ttk.Label(performer,text='内置守护者按节目切换动作。\n可导入有权使用的 GIF：先将一张命名为 patrol.gif 放进文件夹，再导入该文件夹。\n缺少的动作由内置角色补位；更换素材需重新导入。',foreground=self.MUTED,wraplength=520*self.ui_scale).pack(anchor='w',pady=(10,0))
+        for heading,body in (
+            ('相机与范围','摄像头用于入镜检测与本人核对，请朝向自己并缩小取景范围。检测区限制触发，框外画面仍可能参与检测。'),
+            ('本机数据','不保存摄像头照片或录像，不上传画面。选择“记住本人”可加密保存人脸特征；另保存设置、事件计数与主动导入的素材。'),
+            ('使用边界','检测不能证明窥屏意图。请勿用于偷拍、羞辱、曝光或监控他人的工作生活；导入与公开演示素材须有相应使用权限。')):
+            ttk.Label(usage,text=heading,font=('Microsoft YaHei UI',10,'bold')).pack(anchor='w',pady=(0,4))
+            ttk.Label(usage,text=body,foreground=self.MUTED,wraplength=520*self.ui_scale).pack(anchor='w',pady=(0,12))
         self.set_camera_controls(not self.paused)
         if page == '保护':tabs.select(protection)
         elif page == '相机':tabs.select(camera)
         elif page == '动画':tabs.select(performer)
+        elif page == '使用说明':tabs.select(usage)
 
     def close_preferences(self):
         if self.demo_bar:self.hide_bar(clear_deadline=True)
@@ -494,7 +494,7 @@ class PrivacyApp:
             self.detail_var.set('动图正在准备，稍等一下。');return
         folder=filedialog.askdirectory(parent=self.preferences_window or self.root,title='选择按素材说明命名的 GIF 文件夹')
         if not folder:return
-        if not messagebox.askyesno('导入本地素材','请确认这些动图是你有权使用的。素材只保存在本机，不会进入公开包。\n缺少的动作会显示原创哨兵。继续导入？',parent=self.preferences_window or self.root):return
+        if not messagebox.askyesno('导入本地素材','请确认这些动图是你有权使用的。素材只保存在本机，不会自动发布。\n缺少的动作会显示内置守护者。继续导入？',parent=self.preferences_window or self.root):return
         self.media_task=queue.SimpleQueue()
         results=self.media_task;profile=self.data_dir;builtin=performer_asset_dir()
         def work():
@@ -515,7 +515,9 @@ class PrivacyApp:
         if okay:
             self.reload_local_media()
             self.detail_var.set(f'已导入 {result} 个本地动图。到设置里预览看看。')
-        else:self.detail_var.set('动图没导入：'+str(result))
+        else:
+            self.detail_var.set('动图未导入，原素材已保留。')
+            messagebox.showerror('动图未导入',str(result),parent=self.preferences_window or self.root)
 
     def reload_local_media(self):
         if self.performer_panel:self.performer_panel.close()
@@ -534,7 +536,9 @@ class PrivacyApp:
     def remove_local_media(self):
         if self.media_task is not None:
             self.detail_var.set('请等动图导入完成后再删除。');return
-        if not messagebox.askyesno('删除导入素材','删除本应用导入的动图并恢复本版本内置动画？本人模板、设置和录像不受影响。',parent=self.preferences_window or self.root):return
+        if self.media_task is not None:
+            self.detail_var.set('动图正在导入，完成后可删除。');return
+        if not messagebox.askyesno('删除导入素材','删除已导入的动图，恢复内置守护者？不会删除你的原始素材。',parent=self.preferences_window or self.root):return
         try:
             clear_packs(self.data_dir,disable_portable=True);forget_media_libraries(self.data_dir/'media-packs');self.reload_local_media()
             self.detail_var.set('导入素材已删除，已恢复本版本内置动画。')
@@ -545,41 +549,6 @@ class PrivacyApp:
             if widget is not None and widget.winfo_exists():
                 widget.configure(state='disabled' if running else idle)
 
-    def clean_observer_crop(self,packet):
-        if not self.valid_observer(packet):return None
-        fh,fw=packet.frame.shape[:2]
-        index=core.matching_region(packet.face,fw,fh,self.rois)
-        if index is None:return None
-        bounds=core.observer_crop(packet.face,fw,fh,self.rois[index],eye_mode=False)
-        return core.safe_observer_crop(packet.frame,packet.face,bounds,
-                                      packet.private_boxes or packet.owner_boxes) if bounds else None
-
-    def recording_changed(self):
-        self.recorder.finish()
-        if self.record_enabled.get() and self.recorder.error:
-            self.recorder.close();self.recorder=EventRecorder(self.data_dir/'recordings',core.cv2)
-        self.save_config()
-
-    def process_recording(self,packet,now,show_observer):
-        if not self.record_enabled.get() or self.paused or self.enrolling or self.owner_verifying:
-            if self.recorder.target is not None:self.recorder.finish()
-        else:
-            crop=self.clean_observer_crop(packet) if show_observer else None
-            item=next((item for item in packet.faces if item['bbox']==packet.face),{})
-            self.recorder.feed(crop,now,packet.serial,item.get('track_id','observer'))
-        if self.recorder.error:
-            self.record_summary.set('录像：保存遇到问题')
-            if self.recorder.error!=getattr(self,'last_record_error',''):
-                self.detail_var.set(self.recorder.error);self.last_record_error=self.recorder.error
-        elif self.recorder.recording:self.record_summary.set('● 正在录像 · 原始特写')
-        else:self.record_summary.set('录像：已开启，等待目标' if self.record_enabled.get() else '录像：关闭')
-        self.record_indicator.set('● 录像中' if self.recorder.recording else '')
-
-    def open_recordings(self):
-        if self.recordings_panel is not None:
-            self.recordings_panel.window.lift();return
-        self.recordings_panel=RecordingsPanel(self)
-
     def protection_policy(self):
         if not hasattr(self,'cover_policy'):self.cover_policy=ProtectionPolicy()
         return self.cover_policy
@@ -589,16 +558,19 @@ class PrivacyApp:
                      and not self.paused and not self.enrolling and not self.owner_verifying and bool(self.owner_samples))
         if not trustworthy:return None
         height,width=packet.frame.shape[:2]
-        candidates=[item for item in packet.faces if item.get('identity') not in ('owner','unregistered')
-            and (item.get('detection_accepted',item.get('protection_candidate',False))
-                 or self.valid_observer(packet) and item['bbox']==packet.face)
-            and core.matching_region(item['bbox'],width,height,self.rois) is not None]
-        # Synthetic/legacy packets may supply only the already-verified face.
-        if self.valid_observer(packet) and not candidates and not packet.faces:
-            return True if not self.attention_required.get() else None
-        if not candidates:return False
+        candidates=self.observation_candidates(packet)
+        unresolved=any(item.get('identity') in ('uncertain','other')
+                       and item.get('detection_accepted')
+                       and (item.get('identity')=='uncertain' or item.get('face_confirmed') is not True
+                            or item.get('track_id') is None)
+                       and core.matching_region(item['bbox'],width,height,self.rois) is not None
+                       for item in packet.faces)
+        if not candidates:
+            # Unknown evidence cannot start a cover or establish absence from
+            # an existing cover. A trustworthy empty/owner-only frame can.
+            return None if unresolved else False
         if not self.attention_required.get():return True
-        unknown=False
+        unknown=unresolved
         for item in candidates:
             if facing_screen(item):return True
             pose=face_pose(item.get('row'))
@@ -621,8 +593,12 @@ class PrivacyApp:
             else:notice.dismiss()
         if not self.sensitive.get() or not self.has_protection():
             policy.reset();return
-        action=policy.update(now,packet.serial,self.protection_signal(packet),
-                             self.mask_active,self.auto_mask,self.attention_required.get())
+        fresh=(packet.frame is not None and -.05<=now-packet.timestamp<=core.MAX_FRAME_AGE)
+        signal=self.protection_signal(packet) if fresh else None
+        targets=tuple(item['track_id'] for item in self.observation_candidates(packet)
+                      if not self.attention_required.get() or facing_screen(item))
+        action=policy.update(now,packet.serial,signal,self.mask_active,self.auto_mask,
+                             self.attention_required.get(),targets=targets)
         if action=='cover':self.show_mask(automatic=True)
         elif action=='uncover':self.restore()
 
@@ -635,8 +611,10 @@ class PrivacyApp:
     def manual_restore(self):
         if not self.mask_active:return
         self.restore()
+        self.hide_bar(clear_deadline=True)
+        self.guard_snooze_until=time.monotonic()+30
         self.snooze_protection(30)
-        self.detail_var.set('内容已恢复，30 秒内不再自动遮挡。监测和围观统计继续。')
+        self.detail_var.set('内容已恢复，30 秒内暂缓提醒与自动遮挡；监测和统计继续。')
         if getattr(self,'cover_notice',None) is None and isinstance(self.root,tk.Misc):
             self.cover_notice=CoverSnooze(self)
             self.cover_notice.update(30)
@@ -662,10 +640,13 @@ class PrivacyApp:
         was_active=self.mask_active;was_automatic=self.auto_mask
         self.restore();self.protected_windows=list(tokens)
         self.protection_gate.reset();self.protection_serial=-1
-        self.sensitive.set(self.has_protection());self.update_region_label();self.save_config();self.update_tray()
+        self.sync_auto_cover_choice();self.update_region_label();self.save_config();self.update_tray()
         self.detail_var.set('选好了。窗口移动或缩放时，保护范围会跟着走。' if tokens else '已取消窗口保护。')
         if was_active and self.has_protection():self.show_mask(automatic=was_automatic)
         self.update_protection_summary()
+
+    def sync_auto_cover_choice(self):
+        self.sensitive.set(bool(getattr(self,'auto_cover_preference',True) and self.has_protection()))
 
     def has_protection(self):
         return self.valid_protect_region() or bool(self.protected_windows)
@@ -715,11 +696,11 @@ class PrivacyApp:
     def test_protection(self):
         if self.mask_active:return
         if not self.has_protection():
-            self.open_window_picker();self.detail_var.set('先选择窗口，再点“测测试遮挡”。这一步不需要相机。')
+            self.open_window_picker();self.detail_var.set('先选择窗口，再点“测试遮挡”。这一步不需要相机。')
         else:
             self.show_mask(automatic=False)
             self.test_cover_until=time.monotonic()+3
-            self.detail_var.set('正在测测试遮挡，3 秒后自动恢复。测试不会计次或录像。')
+            self.detail_var.set('正在测试遮挡，3 秒后自动恢复；不计入统计。')
         self.update_protection_summary()
 
     def sync_window_masks(self,now):
@@ -789,11 +770,12 @@ class PrivacyApp:
         from small_mirror_onboarding import build_owner_window
         build_owner_window(self)
 
-    def begin_enrollment(self):
+    def begin_enrollment(self,supplement=False):
         if self.worker and self.worker.stop_event.is_set():
             self.owner_status.set('相机正在关闭，等一下再试。');return
         if self.paused:self.toggle_pause()
         if self.paused:return
+        self.owner_supplement=bool(supplement and self.owner_samples)
         if getattr(self,'pending_owner_samples',None) is not None:
             self.worker.identity_command('templates',self.owner_samples)
         self.pending_owner_samples=None;self.owner_verified=False
@@ -803,10 +785,13 @@ class PrivacyApp:
         self.finish_selection();self.reset_observer();self.hide_bar(clear_deadline=True)
         self.enroll_button.configure(text='等相机画面出来…',state='disabled')
         self.delete_owner_button.configure(state='disabled');self.retry_owner_button.configure(state='disabled')
+        if getattr(self,'supplement_owner_button',None):self.supplement_owner_button.configure(state='disabled')
         self.owner_status.set('看这里。画面出来后，确认框里是你。')
         from small_mirror_onboarding import set_step
         set_step(self,0,'只有你一人时直接确认；画面里有多人时，点一下你自己的脸。')
-        self.detail_var.set('正在认识你，先暂停回敬和录像。')
+        if self.owner_supplement:
+            set_step(self,0,'戴好平时用的耳机，保持眼睛、鼻子和嘴无遮挡。拍完后会与原来的你核对。')
+        self.detail_var.set('正在录入本人，提醒与自动遮挡已暂停。')
 
     def owner_point(self,event):
         if not self.enrolling or self.enroll_selected or not self.owner_preview_map:return
@@ -900,18 +885,37 @@ class PrivacyApp:
         if not status:return
         self.owner_progress.configure(value=status['count'])
         self.owner_status.set('四个角度都拍好了，接着验证一下' if status['done'] else f'第 {status["stage"]+1}/4 步 · {status["message"]}')
-        self.enroll_button.configure(text='下一步：验证' if status['done'] else '正在采集…',state='normal' if status['done'] else 'disabled',command=self.finish_enrollment)
+        if status['done']:
+            self.enroll_button.configure(text='下一步：验证',state='normal',command=self.finish_enrollment)
+        elif status['stage']==3 and not status.get('manual_last_pose',False):
+            self.enroll_button.configure(text='低头识别不通过？手动补拍',state='normal',command=self.manual_last_enrollment)
+        else:
+            self.enroll_button.configure(text='正在手动补拍…' if status.get('manual_last_pose',False) else '正在采集…',state='disabled')
         lost='没跟上' in status['message'] or '不像' in status['message']
-        self.retry_owner_button.configure(text='重新选我' if lost else '这一步重来',command=self.begin_enrollment if lost else self.retry_enrollment)
+        self.retry_owner_button.configure(text='重新选我' if lost else '这一步重来',
+            command=(lambda:self.begin_enrollment(supplement=getattr(self,'owner_supplement',False))) if lost else self.retry_enrollment)
 
     def capture_enrollment(self):
         if self.worker:self.worker.identity_command('capture')
+
+    def manual_last_enrollment(self):
+        if self.worker:
+            self.enroll_button.configure(state='disabled',text='正在准备补拍…')
+            self.worker.identity_command('manual_last_pose')
 
     def finish_enrollment(self):
         packet=self.current_packet()
         if not packet.enrollment_status.get('done') or len(packet.enrollment_samples)!=12:
             self.owner_status.set('还没拍完，或相机断开了。重新选一下自己再来。');return
         samples=[sample.copy() for sample in packet.enrollment_samples]
+        if getattr(self,'owner_supplement',False):
+            # Explicit clean-state enrollment only. Require positive matches
+            # to the original owner before the new batch may verify itself.
+            anchors=[sample for sample in samples if similarity(sample,self.owner_samples)>=OWNER_SCORE]
+            if len(anchors)<3 or any(similarity(sample,self.owner_samples+anchors)<OWNER_SCORE for sample in samples):
+                self.owner_status.set('这组没能和原来的你对上。先取下耳机试试，或选择重新录入。')
+                return
+            samples=[sample.copy() for sample in self.owner_samples[:12]]+samples
         self.pending_owner_samples=samples
         self.worker.identity_command('templates',samples)
         self.enrolling=False;self.enroll_selected=False;self.owner_verifying=True;self.owner_verified=False
@@ -919,9 +923,11 @@ class PrivacyApp:
         self.owner_verification_serial=-1;self.owner_verification_target=None
         self.reset_observer();self.hide_bar(clear_deadline=True)
         self.owner_status.set('最后确认一下：正对镜头，轻轻动动头')
-        self.detail_var.set('正在验证新模板；旧模板尚未替换。')
+        self.detail_var.set('正在验证补录结果；原来的样本会保留。' if getattr(self,'owner_supplement',False) else
+                            '正在验证新模板；旧模板尚未替换。')
         self.enroll_button.configure(text='正在验证…',state='disabled')
-        self.retry_owner_button.configure(text='重新录入',state='normal',command=self.begin_enrollment)
+        self.retry_owner_button.configure(text='重新采集',state='normal',
+            command=lambda:self.begin_enrollment(supplement=getattr(self,'owner_supplement',False)))
         self.delete_owner_button.configure(state='disabled')
         from small_mirror_onboarding import set_step
         set_step(self,2,'认出你后点“保存并完成”。取消或验证失败时，原来的模板仍保留。')
@@ -948,6 +954,7 @@ class PrivacyApp:
         if self.worker and getattr(self,'pending_owner_samples',None) is not None:
             self.worker.identity_command('templates',self.owner_samples)
         self.pending_owner_samples=None;self.owner_verified=False
+        self.owner_supplement=False
         if self.worker:self.worker.identity_command('cancel')
         self.enrolling=False;self.enroll_selected=False;self.owner_verifying=False;self.reset_observer()
         if self.owner_window:self.owner_window.destroy();self.owner_window=None
@@ -1048,12 +1055,23 @@ class PrivacyApp:
     def start_protection(self):
         if self.worker and self.worker.is_alive():
             self.toggle_pause();return
+        if not self.confirm_camera_use():return
         if not self.owner_samples:
             self.open_owner_settings()
             self.resume_after_enrollment=True
             self.begin_enrollment()
             return
         self.toggle_pause()
+
+    def confirm_camera_use(self):
+        if self.camera_notice_accepted:return True
+        accepted=messagebox.askyesno('开启本机摄像头？',
+            '画面在本机用于入镜检测与本人核对，不保存照片或录像，不上传。\n\n'
+            '请将摄像头朝向自己，尽量避开无关工位。检测区仅限制触发，框外画面仍可能参与检测。\n\n'
+            '请落实场景所需告知与同意；你的确认不能代替他人同意。\n\n继续开启？',parent=self.root)
+        self.camera_notice_accepted=bool(accepted)
+        if not accepted:self.detail_var.set('相机未开启；仍可手动遮挡或预览原创动画。')
+        return bool(accepted)
 
     def retry_camera(self):
         if self.worker and self.worker.is_alive():
@@ -1132,6 +1150,7 @@ class PrivacyApp:
         except ValueError:
             self.detail_var.set('请输入 0 到 10 的相机编号。')
             return
+        if not self.confirm_camera_use():return
         self.paused = False
         self.camera_started_at=time.monotonic();self.camera_last_frame_at=None
         self.last_error = ''
@@ -1141,7 +1160,9 @@ class PrivacyApp:
         self.worker = core.CameraWorker(index,self.owner_samples)
         self.worker.configure(self.rois, True, self.sensitivity.get(), self.resolution.get(), exclusions=self.exclusions)
         self.worker.start()
-        self.preview_enabled.set(True);self.toggle_preview()
+        # Starting detection does not expose the main camera preview. Enrollment
+        # owns its separate preview; the main view opens only by a user action.
+        self.toggle_preview()
         self.camera_button.configure(text='正在启动…', state='disabled')
         self.set_camera_controls(True)
         self.detail_var.set('正在开启相机；本人核验后自动排除。' if self.owner_samples else '相机开启后，请点“认识我”录入本人。')
@@ -1163,28 +1184,33 @@ class PrivacyApp:
         self.last_serial = -1
         self.attention_since=None;self.attention_target=None;self.attention_hits=0;self.attention_serial=-1
         if hasattr(self,'facing_timer'):self.facing_timer.reset()
+        if hasattr(self,'observer_group'):self.observer_group.reset()
+        self.observer_slots=[];self.observer_packet_serial=None
         self.protection_absent_since=None
         if hasattr(self,'protection_gate'):self.protection_gate.reset();self.protection_serial=-1
-        if hasattr(self,'recorder'):self.recorder.finish()
 
-    def valid_observer(self, packet):
-        if (packet.frame is None or packet.face is None or self.paused or self.enrolling or self.owner_verifying
-                or not self.owner_samples or not packet.identity_ready):
-            return False
+    def observation_candidates(self,packet):
+        """One explicit input contract for masks, portraits and event counts."""
+        if (packet.frame is None or not packet.ready or packet.error or self.paused
+                or self.enrolling or self.owner_verifying or not self.owner_samples or not packet.identity_ready):return []
         height, width = packet.frame.shape[:2]
-        return (core.matching_region(packet.face, width, height, self.rois) is not None
-                and not any(tuple(packet.face)==tuple(box) for box in packet.owner_boxes))
+        return [item for item in packet.faces if item.get('identity')=='other'
+                and item.get('face_confirmed') is True and item.get('detection_accepted')
+                and item.get('track_id') is not None
+                and core.matching_region(item['bbox'],width,height,self.rois) is not None
+                and not any(tuple(item['bbox'])==tuple(box) for box in packet.owner_boxes)]
 
     def observe_packet(self, packet, now):
         """One count per visit; show only fresh, currently valid observer frames."""
         if self.paused or not self.rois or self.enrolling or self.owner_verifying or not self.owner_samples:
             self.reset_observer()
             return False
-        valid = self.valid_observer(packet)
-        if self.attention_required.get():
-            if not hasattr(self,'facing_timer'):self.facing_timer=FacingTimer()
-            candidate=next((item for item in packet.faces if item['bbox']==packet.face),None) if valid else None
-            valid=self.facing_timer.update(now,packet.serial,candidate) and valid
+        if not hasattr(self,'observer_group'):self.observer_group=ObserverGroup()
+        fresh=(packet.frame is not None and -.05<=now-packet.timestamp<=core.MAX_FRAME_AGE)
+        candidates=self.observation_candidates(packet) if fresh else []
+        self.observer_slots=self.observer_group.update(now,packet.serial,candidates,self.attention_required.get())
+        self.observer_packet_serial=packet.serial
+        valid=any(item is not None for item in self.observer_slots)
         if valid:
             if (self.observer_absent_since is not None
                     and now-self.observer_absent_since >= self.session_gate.absence_seconds):
@@ -1277,7 +1303,6 @@ class PrivacyApp:
         if show_observer:self.last_reaction_at=now
         self.update_enrollment(packet)
         self.process_protection(packet,now)
-        self.process_recording(packet,now,show_observer)
         self.sync_window_masks(now)
         self.owner_summary.set('本人：已认出你' if packet.owner_boxes else '本人：已录入' if self.owner_samples else '本人：还没录入')
         if self.paused:
@@ -1300,7 +1325,9 @@ class PrivacyApp:
             self.status_var.set('请框选后方区域')
         else:
             _summary,inside=core.detection_summary(packet,self.rois)
-            if show_observer:status='观察者入镜'
+            if show_observer:
+                count=sum(item is not None for item in self.observer_slots)
+                status=f'{count} 位观察者入镜' if count>1 else '观察者入镜'
             elif packet.face is not None and self.attention_required.get():
                 candidate=next((item for item in packet.faces if item['bbox']==packet.face),None)
                 status='面朝屏幕 · 确认中' if facing_screen(candidate) else '检测到人 · 等待朝向'
@@ -1315,16 +1342,17 @@ class PrivacyApp:
             if health in ('stalled','waiting'):
                 preview=core.FacePacket(capture_info='相机画面已中断' if health=='stalled' else '等待相机新画面…')
             self.render_preview(preview)
+        reminder_paused=now<getattr(self,'guard_snooze_until',0) or self.protection_policy().remaining(now)>0
         if self.adjusting:
-            self.show_bar(packet, force_placeholder=True)
-        elif show_observer:
-            self.show_bar(packet)
-        elif self.mask_active and self.using_performer():
-            self.show_bar(packet,force_placeholder=True,performer_only=True)
-        elif self.keep_performer_during_miss(packet,now):
-            self.show_bar(packet,force_placeholder=True,performer_only=True)
+            self.show_bar()
+        elif show_observer and not reminder_paused:
+            self.show_bar(target=next(item['track_id'] for item in self.observer_slots if item is not None))
+        elif self.mask_active:
+            self.show_bar()
+        elif self.keep_performer_during_miss(packet,now) and not reminder_paused:
+            self.show_bar()
         elif self.demo_bar and now < self.bar_until:
-            self.show_bar(packet, force_placeholder=True)
+            self.show_bar()
         else:
             self.hide_bar()
 
@@ -1335,9 +1363,14 @@ class PrivacyApp:
         if snapshot is None:return packet
         serial,captured_at,frame=snapshot
         if time.monotonic()-captured_at>core.MAX_FRAME_AGE:return packet
-        # Box labels belong to recent matching-size detection frames only.
+        # A visible detection result uses its own camera pixels and the same
+        # expiry as automatic actions. Never put old boxes on newer pixels or
+        # hide valid decision evidence after a separate .3-second UI timeout.
+        if (packet.frame is not None and packet.faces and not packet.error
+                and -.05<=time.monotonic()-packet.timestamp<=core.MAX_FRAME_AGE):
+            return replace(packet,identity_ready=False)
         recent=(packet.frame is not None and frame.shape==packet.frame.shape
-                and time.monotonic()-packet.timestamp<.3)
+                and serial==packet.serial and captured_at==packet.timestamp)
         return replace(packet,serial=serial,timestamp=captured_at,frame=frame,faces=packet.faces if recent else [],
                        owner_boxes=packet.owner_boxes if recent else [],ready=True,
                        face=None,roi=None,region_index=None,identity_ready=False,private_boxes=[])
@@ -1548,26 +1581,13 @@ class PrivacyApp:
 
     def bar_size(self):
         if self.custom_bar_size:return tuple(self.custom_bar_size)
-        sizes=PERFORMER_SIZES if self.using_performer() else HEAD_SIZES
-        return sizes.get(self.display_size.get(), (560,340) if self.using_performer() else (360,280))
-
-    def using_performer(self):
-        return self.frame_style.get()==FRAME_STYLES[0]
-
-    def frame_style_changed(self):
-        choices=PERFORMER_SIZES if self.using_performer() else HEAD_SIZES
-        self.display_size.set(next(iter(choices)))
-        if getattr(self,'size_picker',None) is not None and self.size_picker.winfo_exists():
-            self.size_picker.configure(values=tuple(choices))
-        self.custom_bar_size=None;self.performer_started_at=None;self.performer_target=None
-        self.hide_bar(clear_deadline=True);self.save_config()
+        sizes=GUARD_SIZES
+        return sizes.get(self.display_size.get(),next(iter(sizes.values())))
 
     def preview_performer(self):
         if self.demo_bar:
             self.hide_bar(clear_deadline=True)
             return
-        if not self.using_performer():
-            self.frame_style.set(FRAME_STYLES[0]);self.frame_style_changed()
         self.manual_trigger()
 
     def open_performer_panel(self):
@@ -1638,9 +1658,54 @@ class PrivacyApp:
             self.bar_canvas.configure(width=width, height=height)
             place_window(self.bar, *self.bar_position, width, height)
             self._bar_geometry=geometry
-        if self.adjusting!=getattr(self,'_bar_adjusting',None):
-            configure_floating_window(self.bar, click_through=not self.adjusting, no_activate=True)
+        mode=(self.adjusting,)
+        if mode!=getattr(self,'_bar_interaction_mode',None):
+            configure_floating_window(self.bar, click_through=self.bar_click_through(), no_activate=True)
             self._bar_adjusting=self.adjusting
+            self._bar_interaction_mode=mode
+
+    def bar_click_through(self):
+        return False
+
+    def guard_action(self):
+        if self.demo_bar:
+            self.hide_bar(clear_deadline=True);return
+        if self.mask_active:self.manual_restore()
+        else:
+            self.guard_snooze_until=time.monotonic()+30
+            self.hide_bar(clear_deadline=True)
+            self.detail_var.set('提醒已收起，30 秒内不重复；自动保护照常。')
+
+    def update_guard_action(self,width,height):
+        if not isinstance(self.bar,tk.Misc):return
+        visible=not self.adjusting
+        button=getattr(self,'guard_restore_button',None)
+        if not visible:
+            if button is not None and button.winfo_exists():button.place_forget()
+            return
+        scale=min(width/440,height/360)
+        cache=getattr(self,'guard_button_styles',None)
+        if cache is None:self.guard_button_styles=cache={}
+        key=round(scale*1000)
+        if key not in cache:
+            style=ttk.Style(self.root);name=f'GuardAction{key}.TButton';element=f'Crazy.GuardAction{key}'
+            edge=max(18,round(20*scale));radius=max(3,round(5*scale));images=[]
+            for color in (self.PANEL,self.SOFT):
+                picture=core.Image.new('RGB',(edge*3,edge*3),self.BG)
+                draw=ImageDraw.Draw(picture)
+                draw.rounded_rectangle((3,3,(edge-2)*3,(edge-2)*3),radius*3,fill=color,outline=self.BORDER,width=3)
+                images.append(core.ImageTk.PhotoImage(picture.resize((edge,edge),core.Image.Resampling.LANCZOS),master=self.root))
+            style.element_create(element,'image',images[0],('active',images[1]),('pressed',images[1]),border=radius,sticky='nsew')
+            style.layout(name,[(element,{'sticky':'nsew','children':[('Button.padding',{'sticky':'nsew','children':[('Button.label',{'sticky':'nsew'})]})]})])
+            style.configure(name,font=('Microsoft YaHei UI',-max(11,round(12*scale))),padding=(round(4*scale),0),foreground=self.TEXT)
+            cache[key]=(name,images)
+        style_name=cache[key][0]
+        if button is None or not button.winfo_exists():
+            button=ttk.Button(self.bar,style=style_name,command=self.guard_action)
+            self.guard_restore_button=button
+        button.configure(style=style_name,text='结束预览' if self.demo_bar else '恢复内容' if self.mask_active else '收起提醒')
+        button.place(relx=1,rely=1,x=-max(7,round(10*scale)),y=-max(5,round(7*scale)),anchor='se',
+                     width=max(76,round(94*scale)),height=max(26,round(28*scale)))
 
     def update_bar_picture(self,picture,width,height):
         self.bar_image=core.ImageTk.PhotoImage(picture)
@@ -1653,7 +1718,7 @@ class PrivacyApp:
     def keep_performer_during_miss(self,packet,now):
         """Short display grace contains only the static actor, never stale faces."""
         last=getattr(self,'last_reaction_at',None)
-        if (last is None or now-last>.45 or not self.using_performer() or not self.observer_active
+        if (last is None or now-last>.45 or not self.observer_active
                 or self.paused or self.enrolling or self.owner_verifying or not self.owner_samples
                 or packet.frame is None or not packet.ready or packet.error):return False
         target=getattr(self,'performer_target',None)
@@ -1663,74 +1728,36 @@ class PrivacyApp:
             if self.attention_required.get() and not facing_screen(candidate):return False
         return True
 
-    def show_bar(self, packet=None, force_placeholder=False,performer_only=False):
-        if packet is None:
-            packet = self.current_packet()
+    def show_bar(self, target=None):
+        """Render the guardian from animation and protection state only."""
         self.ensure_bar()
         width, height = self.display_dimensions()
         canvas = self.bar_canvas
-        crop = None if self.demo_bar or performer_only else self.clean_observer_crop(packet)
-        overlap_hidden=(not self.demo_bar and not performer_only and self.valid_observer(packet) and crop is None)
-        if crop is None:
-            if not force_placeholder and not (overlap_hidden and self.using_performer()):
-                self.hide_bar()
-                return
-        mode=('performer' if self.using_performer() else 'placeholder' if crop is None else 'head',
-              self.demo_bar,self.adjusting)
-        if mode!=getattr(self,'_bar_canvas_mode',None):
+        preview = self.demo_bar or self.adjusting
+        mode = (self.demo_bar, self.adjusting)
+        if mode != getattr(self, '_bar_canvas_mode', None):
             canvas.delete('all')
-            self._bar_picture_created=False
-            self._bar_canvas_mode=mode
-            if self.demo_bar and self.using_performer():
-                canvas.create_text(width/2,round(12*self.ui_scale),text='效果预演 · 相机状态不变',fill=self.MUTED,
-                    font=('Microsoft YaHei UI',9),tags='bar-demo')
-            elif crop is None and not self.using_performer():
-                canvas.create_text(width/2,height/2,text='拖动移动 · 拖边缩放\n双击完成' if self.adjusting else '演示 · 等待后方画面',
-                    fill=self.MUTED,width=width-10,justify='center',font=('Microsoft YaHei UI',9),tags='bar-placeholder')
-        if self.using_performer():
-            now=time.monotonic()
-            item=next((item for item in packet.faces if item['bbox']==packet.face),{})
-            target=('demo' if self.demo_bar or self.adjusting else
-                    (self.performer_target or 'cover') if performer_only else item.get('track_id','observer'))
-            if self.performer_started_at is None or self.performer_target!=target:
-                self.performer_started_at=now;self.performer_target=target
-            if self.performer_renderer is None:self.performer_renderer=PerformerFrameRenderer(getattr(self,'active_media_dir',performer_asset_dir()),
-                getattr(self,'performer_motions',None),getattr(self,'performer_phrases',None),background=True)
-            rgb=core.cv2.cvtColor(crop,core.cv2.COLOR_BGR2RGB) if crop is not None else None
-            protected=not(self.demo_bar or self.adjusting) and self.protection_confirmed()
-            image=self.performer_renderer.render(rgb,(width,height),now-self.performer_started_at,protected=protected)
-            if overlap_hidden or performer_only:
-                # Keep the local performer running when no verified live crop
-                # exists. Geometric overlap itself now retains visible pixels.
-                from PIL import ImageDraw
-                layout=self.performer_renderer._layout((width,height))
-                box=layout['observer'];draw=ImageDraw.Draw(image)
-                draw.rounded_rectangle(box,12,fill=self.PANEL)
-                note=('等待观察者\n仅显示已确认的后方人物' if self.paused or getattr(self,'test_cover_until',0) else
-                      '正在确认\n人物画面已暂隐') if performer_only else '暂无有效画面\n正在确认'
-                draw.text(((box[0]+box[2])/2,(box[1]+box[3])/2),note,
-                          anchor='mm',align='center',fill=self.MUTED,
-                          font=self.performer_renderer._font(13*layout['scale']))
-                if performer_only and not protected:
-                    draw.rectangle((round(width*.45),0,width,round(40*layout['scale'])),fill=self.BG)
-                    draw.text((width-18,round(19*layout['scale'])),'正在重新确认 · 人物画面已暂隐',anchor='ra',
-                              fill=self.MUTED,font=self.performer_renderer._font(10*layout['scale']))
-            self.clear_mask_frames()
-            self.update_bar_picture(image,width,height)
-            if self.demo_bar:
-                canvas.coords('bar-demo',width/2,round(12*self.ui_scale))
-                canvas.tag_raise('bar-demo')
-        elif crop is None:
-            self.clear_mask_frames()
-            canvas.coords('bar-placeholder',width/2,height/2)
-            canvas.itemconfigure('bar-placeholder',width=width-10)
-        else:
-            self.clear_mask_frames()
-            crop = deform(crop,self.effect.get(),core.cv2)
-            image = core.Image.fromarray(core.cv2.cvtColor(crop, core.cv2.COLOR_BGR2RGB))
-            image = image.resize(core.fit_size(image.width, image.height, width, height), core.Image.Resampling.BILINEAR)
-            self.update_bar_picture(image,width,height)
-            if self.bugs.get()=='特写里':draw_bugs(canvas,width,height,time.monotonic(),self.ui_scale)
+            self._bar_picture_created = False
+            self._bar_canvas_mode = mode
+        now = time.monotonic()
+        if preview:
+            target = 'demo'
+        elif target is None:
+            target = self.performer_target or 'cover'
+        if self.performer_started_at is None or self.performer_target != target:
+            self.performer_started_at = now
+            self.performer_target = target
+        if self.performer_renderer is None:
+            self.performer_renderer = PerformerFrameRenderer(
+                getattr(self, 'active_media_dir', performer_asset_dir()),
+                getattr(self, 'performer_motions', None),
+                getattr(self, 'performer_phrases', None), background=True)
+        protected = not preview and self.protection_confirmed()
+        image = self.performer_renderer.render_guard(
+            (width, height), now - self.performer_started_at, protected=protected,
+            preview=preview, protection_pending=not preview and self.mask_active and not protected)
+        self.clear_mask_frames()
+        self.update_bar_picture(image, width, height)
         if self.adjusting:
             canvas.delete('bar-adjust')
             canvas.create_text(width/2,height-12,text='拖动移动 · 拖边缩放 · 双击完成',fill=self.ACCENT,
@@ -1738,14 +1765,15 @@ class PrivacyApp:
             canvas.create_rectangle(1,1,width-2,height-2,outline=self.ACCENT,width=2,tags='bar-adjust')
             for x,y in ((2,2),(width-9,2),(2,height-9),(width-9,height-9)):
                 canvas.create_rectangle(x,y,x+7,y+7,fill=self.ACCENT,outline='',tags='bar-adjust')
+        self.update_guard_action(width,height)
         if not self.bar_shown:
             self.bar.deiconify()
-            configure_floating_window(self.bar, click_through=not self.adjusting, no_activate=True)
+            configure_floating_window(self.bar, click_through=self.bar_click_through(), no_activate=True)
             self.bar_shown = True
             self.bar_needs_raise=False
         elif getattr(self,'bar_needs_raise',False):
             # Raise once when a new/remapped mask could cover the independent frame.
-            configure_floating_window(self.bar,click_through=not self.adjusting,no_activate=True)
+            configure_floating_window(self.bar,click_through=self.bar_click_through(),no_activate=True)
             self.bar_needs_raise=False
 
     def hide_bar(self, clear_deadline=False):
@@ -1770,17 +1798,17 @@ class PrivacyApp:
         self.demo_bar = True
         if getattr(self,'performer_preview_button',None) and self.performer_preview_button.winfo_exists():self.performer_preview_button.configure(text='停止预览')
         self.performer_started_at=None;self.performer_target=None
-        self.show_bar(force_placeholder=True)
+        self.show_bar()
 
     def change_crop(self):
         self.custom_bar_size = None
         self.save_config()
         if self.bar_shown:
-            self.show_bar(force_placeholder=self.demo_bar or self.adjusting)
+            self.show_bar()
 
     def adjust_bar(self):
         self.adjusting = True
-        self.show_bar(force_placeholder=True)
+        self.show_bar()
         self.detail_var.set('拖动移动，拖边缘或四角调整大小，双击完成。')
 
     def bar_edges(self, event):
@@ -1802,7 +1830,7 @@ class PrivacyApp:
         ex,ey,bx,by,w,h,edges = self.drag_origin
         vx, vy, vw, vh, _pw, _ph = core.desktop_bounds(self.root)
         x,y,width,height=resized_rect((bx,by,w,h),edges,event.x_root-ex,event.y_root-ey,(vx,vy,vw,vh),
-                                     (round((420 if self.using_performer() else 140)*self.ui_scale),round((260 if self.using_performer() else 100)*self.ui_scale)),
+                                     (round(280*self.ui_scale),round(280*self.ui_scale)),
                                      (round(960*self.ui_scale),round(720*self.ui_scale)))
         self.bar_position=[x,y]
         if edges:self.custom_bar_size=[round(width/self.ui_scale,2),round(height/self.ui_scale,2)]
@@ -1813,7 +1841,7 @@ class PrivacyApp:
         self.drag_origin = None
         self.hide_bar(clear_deadline=True)
         self.save_config()
-        self.detail_var.set('特写窗口的位置和大小已保存。平时鼠标穿透，不抢焦点。')
+        self.detail_var.set('守护者提醒的位置和大小已保存。')
 
     def valid_protect_region(self, region=None):
         if region is None:
@@ -1833,8 +1861,7 @@ class PrivacyApp:
         if self.protect_regions:
             self.protect_regions.pop()
         self.restore()
-        if not self.has_protection():
-            self.sensitive.set(False)
+        self.sync_auto_cover_choice()
         self.update_region_label()
         self.update_tray()
         self.save_config()
@@ -1844,7 +1871,7 @@ class PrivacyApp:
     def clear_protect_regions(self):
         self.protect_regions = []
         self.restore()
-        self.sensitive.set(bool(self.protected_windows))
+        self.sync_auto_cover_choice()
         self.update_region_label()
         self.update_tray()
         self.save_config()
@@ -1854,6 +1881,7 @@ class PrivacyApp:
         self.sensitive_changed()
 
     def sensitive_changed(self):
+        self.auto_cover_preference=bool(self.sensitive.get())
         self.protection_gate.reset();self.protection_serial=-1
         if self.sensitive.get() and not self.has_protection():
             self.sensitive.set(False)
@@ -1912,6 +1940,7 @@ class PrivacyApp:
                 self.detail_var.set('保护区域太小，请重新选择至少 60×40 的区域。')
             else:
                 self.protect_regions.append([vx+min(x1, x2), vy+min(y1, y2), width, height])
+                self.sync_auto_cover_choice()
                 self.update_region_label()
                 self.save_config()
                 self.detail_var.set(f'已添加第 {len(self.protect_regions)} 个保护区，可再次点击添加。Ctrl+Alt+H 同时遮挡／恢复。')
@@ -1994,7 +2023,7 @@ class PrivacyApp:
             ttk.Label(row, text=('✓  ' if unlocked else '○  ') + achievement['title'],
                       foreground=self.ACCENT if unlocked else self.MUTED).pack(side='left')
             ttk.Label(row, text=f'累计 {achievement["threshold"]} 次', foreground=self.MUTED).pack(side='right')
-        ttk.Label(panel, text='一次连续观察记一次；离开至少 2 秒后再来才重计。\n统计只记次数和时间；录像需单独开启。\n成就默认静音，不弹出庆祝窗口。',
+        ttk.Label(panel, text='一次连续观察记一次；离开至少 2 秒后再来才重计。\n统计只记次数和日期，不保存人物画面。\n成就默认静音，不弹出庆祝窗口。',
                   foreground=self.MUTED, wraplength=370*self.ui_scale).pack(anchor='w', pady=(20, 12))
         ttk.Button(panel, text='清空统计…', command=self.clear_stats).pack(anchor='w')
 
@@ -2023,11 +2052,9 @@ class PrivacyApp:
             self.root.after_cancel(self.tick_after);self.tick_after=None
         if self.worker:
             self.worker.stop()
-        self.recorder.close()
         if getattr(self,'cover_notice',None):self.cover_notice.dismiss()
         if getattr(self,'performer_panel',None):self.performer_panel.close()
         if self.window_picker:self.window_picker.close()
-        if self.recordings_panel:self.recordings_panel.close()
         if self.window_api:self.window_api.close()
         self.save_config()
         self.hide_bar(clear_deadline=True)
@@ -2064,21 +2091,21 @@ def self_test():
     assert not gate.observe(9.2, True)
     assert not gate.observe(9.45, True)
     assert gate.observe(9.71, True)
-    assert HEAD_SIZES['明显 360×280'] == (360, 280)
+    assert GUARD_SIZES['标准 440×360'] == (440, 360)
     assert len(MOTIONS)==6 and len(PHRASES)==3
     renderer=PerformerFrameRenderer(performer_asset_dir())
     # Third-party actor media is optional. Missing clips must use the original
     # sentry, while all model, encryption and compositor checks still run.
     renderer.configure([row[0] for row in MOTIONS],[row[0] for row in PHRASES])
     for _motion,start,seconds in renderer.program.timeline():
-        picture=renderer.render(None,(560,340),start+.6*seconds,protected=True)
+        picture=renderer.render_guard((560,340),start+.6*seconds,protected=True)
         assert picture.size==(560,340) and picture.mode=='RGB'
     print(f'SELF-TEST PASS: YuNet/SFace, Windows encryption, crop/gating, {len(MOTIONS)} local programmes and {len(renderer._clips)} optional clips; camera remained off.')
     return 0
 
 
 def main():
-    parser = argparse.ArgumentParser(description=PRODUCT_TITLE+'：本机人脸录入、自动排除本人、可缩放特写。')
+    parser = argparse.ArgumentParser(description=PRODUCT_TITLE+'：本机录入与本人排除、屏幕遮挡和守护者提醒。')
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--self-test', action='store_true')
     group.add_argument('--smoke-test', action='store_true')
@@ -2109,15 +2136,33 @@ def main():
             root.update()
             assert app.worker is None
             assert app.performer_renderer.wait_for_assets(10), 'Local actor asset decoding timed out'
+            from small_mirror_performer import CLIP_FILES
+            clips = app.performer_renderer._clips
+            assert set(clips) == set(CLIP_FILES), 'Bundled animations missing'
+            assert all(len(clip.frames) == 14 and clip.duration_ms == 1680 for clip in clips.values()), 'Invalid animation timing'
+            program = app.performer_renderer.program
+            checked = set()
+            # Exercise every bundled actor through the real Tk display path,
+            # using generated actor pixels only, with the camera still off.
+            for _motion, _style, step, start in program.steps:
+                clip = step['clip']
+                if clip in checked:
+                    continue
+                picture = app.performer_renderer.render_guard((560, 340), (start + 120) / 1000, protected=False)
+                assert picture.size == (560, 340) and picture.mode == 'RGB'
+                displayed = core.ImageTk.PhotoImage(picture, master=root)
+                assert displayed.width() == 560 and displayed.height() == 340
+                checked.add(clip)
+            assert checked == set(CLIP_FILES), 'Some bundled animations are absent from the programme'
             assert app.stats is not None
             assert app.stats.total == 0
-            assert not app.owner_samples and app.recorder.target is None
+            assert not app.owner_samples and not hasattr(app,'recorder')
             app.preview_performer()
             root.update_idletasks()
             assert app.stats.total == 0
             assert app.performer_renderer is not None
             assert app.bar_image is not None and app.worker is None
-            assert app.recorder.target is None
+            assert not (app.data_dir/'recordings').exists()
             app.open_performer_panel()
             assert len(app.performer_panel.motion_vars)==len(MOTIONS) and len(app.performer_panel.phrase_vars)==len(PHRASES)
             app.performer_panel.preview('patrol')
@@ -2126,21 +2171,7 @@ def main():
             root.update()
             app.hide_bar(clear_deadline=True)
             assert not app.masks
-            # Exercise the packaged encoder with synthetic pixels, never a camera.
             import numpy as np
-            recorder=EventRecorder(args.data_dir/'smoke-codec',core.cv2)
-            for index in range(6):
-                recorder.feed(np.full((120,160,3),40+index*20,dtype=np.uint8),index/6,index,'synthetic')
-            recorder.close()
-            assert not recorder.error and recorder.last_saved is not None,recorder.error
-            capture=core.cv2.VideoCapture(str(recorder.last_saved))
-            try:
-                okay,frame=capture.read()
-                assert okay and frame.shape[:2]==(240,320)
-            finally:
-                capture.release()
-            recorder.last_saved.unlink()
-            recorder.directory.rmdir()
             # Exercise the packaged lazy wizard module with a synthetic camera
             # frame. This must never start the real camera or save a template.
             if app.tick_after is not None:

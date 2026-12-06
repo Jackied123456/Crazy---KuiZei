@@ -17,8 +17,11 @@ import numpy as np
 MODEL = 'face_recognition_sface_2021dec.onnx'
 OWNER_SCORE = .50
 # OpenCV's SFace example uses .363 on LFW. Keep a separate, stricter owner
-# threshold: ambiguous matches can cover content, but are never projected.
+# threshold. A low match is only negative identity evidence when the current
+# native face crop also passes the recognition-quality checks below.
 OTHER_SCORE = .363
+NONOWNER_MIN_PIXELS = 40
+NONOWNER_MIN_CONFIDENCE = .75
 VERIFY_INTERVAL = .5
 TRACK_TTL = .8
 POSES = ('正面看镜头', '轻轻向左转头', '轻轻向右转头', '稍微低头')
@@ -127,40 +130,90 @@ class SFace:
         folder = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))/'models'
         self.engine = cv2.FaceRecognizerSF.create(str(folder/MODEL), '')
 
-    def feature(self, frame, candidate):
+    def quality(self, frame, candidate):
+        """Check usable native input, not a claim of occlusion segmentation.
+
+        Five inferred landmarks cannot prove visible eyes or detect every hand.
+        Geometry, native detail and local eye/mouth texture reject known bad
+        inputs before an embedding can be mistaken for a different person.
+        """
         row = candidate.get('row')
         candidate['identity_hint']=''
+        candidate['identity_quality_ok']=False
+        candidate['identity_nonowner_ready']=False
+        candidate['identity_quality']='unreliable'
         if row is None or len(row)<15 or not np.isfinite(row).all():
-            candidate['identity_hint']='脸部关键点没看清';return None
+            candidate['identity_hint']='脸部关键点没看清';return False
         if min(candidate['bbox'][2:]) < 24:
-            candidate['identity_hint']='脸太小，靠近一点或提高相机分辨率';return None
+            candidate['identity_quality']='too_small'
+            candidate['identity_hint']='脸太小，靠近一点或提高相机分辨率';return False
         # Do not silently undo the high-sensitivity detector's .55 threshold.
         if candidate.get('confidence',0)<.55:
-            candidate['identity_hint']='人脸还没看清';return None
+            candidate['identity_hint']='人脸还没看清';return False
+        if candidate.get('face_confirmed') is False:
+            candidate['identity_hint']='这张疑似人脸还没确认';return False
+        from small_mirror_core import face_landmark_quality
+        valid,reason=face_landmark_quality(row)
+        if not valid:
+            candidate['identity_hint']=reason or '五官位置没看清';return False
+        if frame is None or getattr(frame,'ndim',0)!=3:
+            candidate['identity_hint']='还没有可核对的相机画面';return False
         x,y,w,h=candidate['bbox']
         crop=frame[max(0,y):min(frame.shape[0],y+h),max(0,x):min(frame.shape[1],x+w)]
-        if not crop.size:
-            candidate['identity_hint']='整张脸还没进入画面';return None
+        if not crop.size or crop.shape[0]<.95*h or crop.shape[1]<.95*w:
+            candidate['identity_hint']='整张脸还没进入画面';return False
         gray=self.cv2.cvtColor(crop,self.cv2.COLOR_BGR2GRAY)
         if not 15<float(gray.mean())<245:
-            candidate['identity_hint']='脸上太暗或太亮，调整一下光线';return None
+            candidate['identity_hint']='脸上太暗或太亮，调整一下光线';return False
         if self.cv2.Laplacian(gray,self.cv2.CV_64F).var()<15:
-            candidate['identity_hint']='画面有点糊，稍微稳一下';return None
+            candidate['identity_hint']='画面有点糊，稍微稳一下';return False
+        points=np.asarray(row[4:14],dtype=np.float32).reshape(5,2)
+        # Check the two eye regions and the mouth region separately. A clear
+        # background or a hand edge must not compensate for missing detail in
+        # these regions merely by raising whole-crop Laplacian variance.
+        radius=max(2,int(round(min(w,h)*.065)))
+        for point in (points[0],points[1],(points[3]+points[4])/2):
+            px,py=float(point[0])-x,float(point[1])-y
+            left,top=int(round(px))-radius,int(round(py))-radius
+            right,bottom=left+radius*2+1,top+radius*2+1
+            if min(left,top)<0 or right>gray.shape[1] or bottom>gray.shape[0]:
+                candidate['identity_hint']='眼睛或嘴部没完整入镜';return False
+            patch=gray[top:bottom,left:right]
+            exposed=np.mean((patch>12)&(patch<248))
+            if exposed<.55 or float(patch.std())<3.5:
+                candidate['identity_hint']='眼睛或嘴部没看清，先别遮住脸';return False
+        candidate['identity_quality']='ready'
+        candidate['identity_quality_ok']=True
+        candidate['identity_nonowner_ready']=(min(w,h)>=NONOWNER_MIN_PIXELS
+            and candidate.get('confidence',0)>=NONOWNER_MIN_CONFIDENCE)
+        return True
+
+    def feature(self, frame, candidate):
+        if not self.quality(frame,candidate):return None
+        row=candidate['row']
         try:
             aligned = self.engine.alignCrop(frame, np.asarray(row, dtype=np.float32))
             return unit_feature(self.engine.feature(aligned))
         except (self.cv2.error,ValueError):
+            candidate['identity_quality_ok']=False
+            candidate['identity_nonowner_ready']=False
+            candidate['identity_quality']='unreliable'
             candidate['identity_hint']='这张脸暂时没核对好';return None
 
     def enrollment_feature(self, frame, candidate):
         x,y,w,h = candidate['bbox']
         if min(w,h) < 64 or candidate.get('confidence',0) < .8:
             return None, '离镜头近一点，让整张脸露出来'
-        crop = frame[y:y+h,x:x+w]
+        if frame is None or getattr(frame,'ndim',0)!=3:
+            return None, '还没看到相机画面，稍等一下'
+        crop = frame[max(0,y):min(frame.shape[0],y+h),max(0,x):min(frame.shape[1],x+w)]
+        if not crop.size or crop.shape[0]<.95*h or crop.shape[1]<.95*w:
+            return None, '往画面中间挪一点，让整张脸露出来'
         gray = self.cv2.cvtColor(crop, self.cv2.COLOR_BGR2GRAY)
         if not 30 < float(gray.mean()) < 235 or self.cv2.Laplacian(gray,self.cv2.CV_64F).var() < 35:
             return None, '画面有点糊或太暗，稳住一下，找个亮一点的位置'
-        return self.feature(frame,candidate), ''
+        feature=self.feature(frame,candidate)
+        return feature, '' if feature is not None else candidate.get('identity_hint','没看清你的脸，再试试')
 
 
 class OwnerTracker:
@@ -209,6 +262,8 @@ class OwnerTracker:
         for item in faces:
             item.pop('identity_source',None)
             bbox = item['bbox']
+            quality_check=getattr(self.recognizer,'quality',None)
+            input_quality=quality_check(frame,item) if quality_check else None
             choices = [(overlap(bbox,t['bbox']),key) for key,t in self.tracks.items()
                        if key not in used and nearby(t['bbox'],bbox)]
             choices.sort(reverse=True)
@@ -229,7 +284,8 @@ class OwnerTracker:
             changed=(descriptor is not None and previous is not None and float(descriptor@previous)<.75)
             # A head crossing another face forces a fresh identity check.
             crossing = any(other is not item and overlap(bbox,other['bbox'])>.12 for other in faces)
-            needs_check = (not self.samples or ambiguous or crossing or changed or track['role']=='uncertain'
+            needs_check = (input_quality is False or not self.samples or ambiguous or crossing or changed or track['role']=='uncertain'
+                           or track['role']=='other' and item.get('identity_nonowner_ready') is False
                            or track['role']=='owner' and now-track.get('owner_verified',-1e9)>=TRACK_TTL
                            or track['role']=='other' and now-track.get('other_verified',-1e9)>=TRACK_TTL
                            or now-track['checked']>=VERIFY_INTERVAL)
@@ -238,7 +294,8 @@ class OwnerTracker:
                 track['feature'] = feature
                 score = similarity(feature,self.samples) if feature is not None and self.samples else None
                 proposed = ('owner' if score is not None and score>=OWNER_SCORE else
-                            'other' if score is not None and score<=OTHER_SCORE else 'uncertain')
+                            'other' if score is not None and score<=OTHER_SCORE
+                            and item.get('identity_nonowner_ready',True) else 'uncertain')
                 if proposed == track.get('proposal') and proposed!='uncertain':
                     track['hits'] += 1
                 else:
@@ -248,7 +305,9 @@ class OwnerTracker:
                         and now-track.get('owner_verified',-1e9)<=TRACK_TTL):
                     pass  # Brief turn/blur bridges only a recently verified owner.
                 elif (feature is None and track['role']=='other' and not crossing and not ambiguous
-                        and not changed and now-track.get('other_verified',-1e9)<=TRACK_TTL):
+                        and not changed and item.get('identity_quality')!='unreliable'
+                        and item.get('face_confirmed') is not False
+                        and now-track.get('other_verified',-1e9)<=TRACK_TTL):
                     pass  # A single blurred frame must not restart the 1 s gate.
                 else:
                     track['role'] = proposed if track['hits']>=2 else 'uncertain'
@@ -266,14 +325,19 @@ class OwnerTracker:
         if len(owners)>1:
             for item in owners:
                 item['identity']='uncertain';self.tracks[item['track_id']]['role']='uncertain'
-        elif len(owners)==1:
+        elif (len(owners)==1 and owners[0].get('face_confirmed') is True
+                and owners[0].get('identity_quality')!='unreliable'):
             # Same-frame evidence: a distinct second face cannot be the one
             # currently verified as owner. Do not require a distant small face
             # to yield an SFace embedding. Never use a stale predicted owner
-            # box, an overlapping face, or an out-of-date identity for this.
+            # box, an overlapping face, an out-of-date identity or a currently
+            # unreliable owner crop for this. Brief owner exclusion is not
+            # evidence that another uncertain candidate is an independent face.
             ox,oy,ow,oh=owners[0]['bbox']
             for item in faces:
-                if item['identity']!='uncertain' or item.get('confidence',0)<.55:continue
+                if (item['identity']!='uncertain' or item.get('confidence',0)<.55
+                        or item.get('face_confirmed') is not True
+                        or item.get('identity_quality')=='unreliable'):continue
                 x,y,w,h=item['bbox']
                 if min(w,h)<12:continue
                 separate=(x+w<=ox-.10*ow or x>=ox+1.10*ow
@@ -307,11 +371,19 @@ class Enrollment:
         self.front_poses=[]
         self.last_seen=None
         self.last_bbox=None
+        self.manual_last_pose=False
+
+    def manual_last_capture(self):
+        # Only a deliberate request during the final pose can waive that pose.
+        if self.automatic and self.stage==len(POSES)-1 and self.capturing:
+            self.manual_last_pose=True
+            self.message='稍微低头、看向镜头并保持，正在补拍'
 
     def capture(self):
         self.capturing = True
 
     def retry(self):
+        self.manual_last_pose=False
         self.samples=self.samples[:self.stage*SAMPLES_PER_POSE]
         self.last_sample=-1e9;self.capturing=True
         if self.stage==0:self.front_poses=[];self.baseline=None
@@ -360,7 +432,7 @@ class Enrollment:
         feature, error = self.recognizer.enrollment_feature(frame,item)
         if feature is None:
             self.message = error;return
-        if self.automatic and not self.pose_ready(item):return
+        if self.automatic and not (self.stage==len(POSES)-1 and self.manual_last_pose) and not self.pose_ready(item):return
         if self.samples and similarity(feature,self.samples)<.363:
             self.message='看着不像刚才那张脸，点“重新选我”确认一下';return
         if self.automatic and self.stage==0:
@@ -368,11 +440,13 @@ class Enrollment:
             self.front_poses.append(face_pose(item.get('row')))
         self.samples.append(feature.copy());self.last_sample=now;self.message=''
         if len(self.samples)%SAMPLES_PER_POSE==0:
+            self.manual_last_pose=False
             if self.automatic and self.stage==0:self.baseline=tuple(np.mean(self.front_poses,axis=0))
             self.stage += 1;self.capturing=self.automatic
 
     def status(self):
         done = self.stage>=len(POSES)
-        return dict(stage=self.stage,count=len(self.samples),capturing=self.capturing,done=done,
+        return dict(stage=self.stage,count=len(self.samples),capturing=self.capturing,done=done,manual_last_pose=self.manual_last_pose,
                     message=self.message or ('拍好了，下一步验证一下' if done else
+                        '稍微低头、看向镜头并保持，正在补拍' if self.manual_last_pose else
                         ('看着镜头，稳住一下','往左转一点 ←','往右转一点 →','下巴往下收一点 ↓')[self.stage]))

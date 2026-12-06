@@ -38,9 +38,9 @@ def build_owner_window(app):
     footer=ttk.Frame(panel);footer.grid(row=3,column=0,sticky='ew')
     app.owner_progress=ttk.Progressbar(footer,maximum=12)
     app.owner_progress.pack(fill='x',pady=(0,round(8*s)))
-    app.remember_owner=tk.BooleanVar(value=True)
+    app.remember_owner=tk.BooleanVar(value=False)
     ttk.Checkbutton(footer,text='只在这台电脑上加密记住我',variable=app.remember_owner).pack(anchor='w')
-    ttk.Label(footer,text='不保存录入照片。验证成功后才替换旧模板。',foreground=app.MUTED,
+    ttk.Label(footer,text='本机提取特征以核对本人，不保存录入照片。\n不勾选时仅本次记住；勾选后加密保存，可随时删除。',foreground=app.MUTED,
         font=('Microsoft YaHei UI',9)).pack(anchor='w',pady=(round(4*s),round(10*s)))
     row=ttk.Frame(footer);row.pack(fill='x')
     app.enroll_button=ttk.Button(row,text='重新录入' if app.owner_samples else '开始录入',
@@ -54,8 +54,11 @@ def build_owner_window(app):
     app.delete_owner_button=ttk.Button(maintenance,text='删除已记住的我',style='Quiet.TButton',
         command=app.delete_owner_template,state='normal' if app.owner_samples else 'disabled')
     app.delete_owner_button.pack(side='left')
+    app.supplement_owner_button=ttk.Button(maintenance,text='补录戴耳机的我',style='Quiet.TButton',
+        command=lambda:app.begin_enrollment(supplement=True),state='normal' if app.owner_samples else 'disabled')
+    app.supplement_owner_button.pack(side='right')
     if app.owner_samples:
-        app.owner_hint.set('已记住你。重新录入时会保留旧模板，直到新模板通过验证。')
+        app.owner_hint.set('已记住你。戴耳机时容易误报，可以补录一组；原来的样本会保留。')
     def reflow(event):
         if event.widget is panel:
             title.configure(wraplength=max(200,event.width-round(20*s)))

@@ -16,7 +16,7 @@ class RecognitionTests(unittest.TestCase):
     def test_distant_face_can_use_a_distinct_current_owner_but_not_a_stale_box(self):
         tracker=OwnerTracker(Recognizer(),[feature(0)]*3)
         def distant():
-            return dict(bbox=(180,20,20,25),confidence=.9,test_feature=None)
+            return dict(bbox=(180,20,20,25),confidence=.9,test_feature=None,face_confirmed=True)
         for now in (0,.2):faces=tracker.update(None,[face(),distant()],now)
         self.assertEqual([item['identity'] for item in faces],['owner','other'])
         self.assertEqual(faces[1]['identity_source'],'same-frame')
@@ -114,11 +114,11 @@ class RecognitionTests(unittest.TestCase):
         tracker.update(None,[item],0)
         self.assertEqual(tracker.update(None,[item],.2)[0]['identity'],'other')
 
-    def test_ambiguous_identity_can_protect_but_never_projects(self):
+    def test_ambiguous_identity_cannot_start_protection_or_project(self):
         faces=[dict(bbox=(20+i*60,20,40,50),identity=role,detection_accepted=True,
                     accepted=True,region_index=0) for i,role in enumerate(('owner','uncertain','other'))]
         result=core.classify_faces(core.DetectionResult(faces=faces),[(0,0,1,1)],True)
-        self.assertEqual([f['protection_candidate'] for f in faces],[False,True,True])
+        self.assertEqual([f['protection_candidate'] for f in faces],[False,False,True])
         self.assertEqual([f['accepted'] for f in faces],[False,False,True])
         self.assertEqual(result.face,faces[-1]['bbox'])
         packet=core.FacePacket(frame=np.zeros((200,300,3),np.uint8),faces=faces)

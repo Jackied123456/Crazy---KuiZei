@@ -55,4 +55,48 @@ class FacingTimer:
         self.missing_since=None
         if serial!=self.serial:
             self.hits+=1;self.serial=serial;self.last_positive=now
-        return now-self.since>=1. and self.hits>=3
+        # Wall time alone must not finish acquisition on a repeated image.
+        return self.last_positive-self.since>=1. and self.hits>=3
+
+
+class ObserverGroup:
+    """Confirm each track separately and allocate at most four stable seats.
+
+    Only transient IDs/timing are retained, never frames, portraits or features.
+    A missing seat immediately returns None; its ID is briefly reserved so a
+    one-frame miss cannot shuffle the other viewers or replay an old portrait.
+    """
+    LIMIT = 4
+    SEAT_GRACE = .45
+
+    def __init__(self):self.reset()
+
+    def reset(self):
+        self.timers={};self.seen={};self.shown={};self.seats=[];self.serial=None
+
+    def update(self,now,serial,candidates,attentive=True):
+        current={item['track_id']:item for item in candidates if item.get('track_id') is not None}
+        fresh=self.serial is None or serial>self.serial
+        if fresh:self.serial=serial
+        for key,timer in list(self.timers.items()):
+            if key not in current:timer.update(now,serial,None)
+            if now-self.seen.get(key,now)>2:
+                self.timers.pop(key,None);self.seen.pop(key,None);self.shown.pop(key,None)
+        ready={}
+        for key,item in current.items():
+            timer=self.timers.setdefault(key,FacingTimer())
+            if fresh:self.seen[key]=now
+            if not attentive or timer.update(now,serial,item):
+                ready[key]=item
+                if fresh:self.shown[key]=now
+        # Keep a seat only while the same target remains current or briefly
+        # absent. A turn/quality failure never retains its image in that seat.
+        for index,key in enumerate(self.seats):
+            if key is not None and key not in ready and now-self.shown.get(key,-math.inf)>self.SEAT_GRACE:
+                self.seats[index]=None
+        for key in ready:
+            if key in self.seats:continue
+            if None in self.seats:self.seats[self.seats.index(None)]=key
+            elif len(self.seats)<self.LIMIT:self.seats.append(key)
+        while self.seats and self.seats[-1] is None:self.seats.pop()
+        return [ready.get(key) for key in self.seats]

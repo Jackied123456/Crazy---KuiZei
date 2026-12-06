@@ -62,7 +62,9 @@ def portable_media_dir(builtin,executable=None):
 def media_dir(data_dir,builtin):
     """Resolve an opaque pack ID, never a user-supplied absolute path."""
     base=Path(data_dir);builtin=Path(builtin)
-    fallback=portable_media_dir(builtin)
+    # Preview builds require an explicit import. Do not silently activate a
+    # character pack left beside an executable or belonging to another build.
+    fallback=builtin
     try:
         pointer=base/'active-media.json'
         if _linked(pointer):return fallback

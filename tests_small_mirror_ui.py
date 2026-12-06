@@ -22,6 +22,7 @@ class InterfaceTests(unittest.TestCase):
         self.profile=tempfile.TemporaryDirectory(dir=Path(__file__).parent/'build',prefix='ui-check-')
         self.root=tk.Tk()
         self.app=mirror.PrivacyApp(self.root,Path(self.profile.name),enable_shell=False)
+        self.app.camera_notice_accepted=True
         if self.app.tick_after is not None:
             self.root.after_cancel(self.app.tick_after);self.app.tick_after=None
         self.root.update_idletasks();self.root.update()
@@ -74,7 +75,7 @@ class InterfaceTests(unittest.TestCase):
             with patch.object(mirror.time,'monotonic',return_value=deadline+.1):app.tick_once()
             self.assertFalse(app.mask_active);self.assertEqual(app.masks,[])
             camera.assert_not_called()
-        self.assertEqual(app.stats.total,0);self.assertFalse(app.recorder.recording)
+        self.assertEqual(app.stats.total,0);self.assertFalse(hasattr(app,'recorder'))
         self.assertEqual(app.protection_policy().remaining(time.monotonic()),0)
 
     def test_manual_restore_notice_can_change_snooze_and_resume_without_opening_camera(self):
@@ -104,14 +105,14 @@ class InterfaceTests(unittest.TestCase):
         self.assertTrue(app.resume_after_enrollment)
         self.assertIsNone(app.worker);self.assertNotIn('保护中',app.status_var.get())
 
-    def test_single_start_expands_video_and_ignores_double_click_while_starting(self):
+    def test_single_start_keeps_preview_collapsed_and_ignores_double_click_while_starting(self):
         app=self.app;app.owner_samples=[np.ones(128,dtype=np.float32)]
         worker,_state=self.fake_worker([None])
         with patch.object(mirror.core,'CameraWorker',return_value=worker) as factory:
             app.camera_button.invoke();app.camera_button.invoke()
             factory.assert_called_once();worker.start.assert_called_once()
-            self.assertTrue(app.preview_enabled.get())
-            self.assertEqual(app.preview_toggle.cget('text'),'收起画面')
+            self.assertFalse(app.preview_enabled.get())
+            self.assertEqual(app.preview_toggle.cget('text'),'展开画面')
             app.tick_once();self.root.update()
             self.assertTrue(app.camera_cancel_button.winfo_ismapped())
             app.camera_cancel_button.invoke();worker.stop.assert_called_once()
@@ -161,13 +162,12 @@ class InterfaceTests(unittest.TestCase):
         app.worker=worker;app.paused=False;app.preview_enabled.set(True);app.camera_started_at=100
         with patch.object(mirror.time,'monotonic',return_value=100):app.tick_once()
         self.assertIsNotNone(app.preview_image)
-        app.mask_active=True;app.auto_mask=True;app.record_enabled.set(True)
+        app.mask_active=True;app.auto_mask=True
         try:
             with patch.object(mirror.time,'monotonic',return_value=103), \
-                 patch.object(app,'sync_window_masks'),patch.object(app,'restore') as restore, \
-                 patch.object(app.recorder,'feed') as feed:
+                 patch.object(app,'sync_window_masks'),patch.object(app,'restore') as restore:
                 app.tick_once();restore.assert_not_called()
-                self.assertIsNone(feed.call_args.args[0])
+                self.assertFalse(hasattr(app,'recorder'))
             self.assertEqual(app.camera_health,'stalled')
             self.assertIsNone(app.preview_image)
             self.assertIn('相机画面已中断',self.texts())
@@ -274,7 +274,8 @@ class InterfaceTests(unittest.TestCase):
         canvas=self.app.preview
         for size in ((220,180),(320,260),(620,320)):
             # An independent canvas gives exact small geometry without a real screen.
-            popup=tk.Toplevel(self.root);popup.geometry(f'{size[0]}x{size[1]}')
+            popup=tk.Toplevel(self.root);popup.overrideredirect(True)
+            popup.geometry(f'{size[0]}x{size[1]}')
             probe=tk.Canvas(popup,highlightthickness=0);probe.pack(fill='both',expand=True)
             self.root.update();self.app.preview=probe
             try:
@@ -341,10 +342,10 @@ class InterfaceTests(unittest.TestCase):
                 self.assertIsNotNone(preview.frame)
                 self.assertFalse(preview.identity_ready)
                 self.assertEqual(preview.faces,[])
-                self.assertFalse(self.app.valid_observer(preview))
+                self.assertEqual(self.app.observation_candidates(preview), [])
                 prior=core.FacePacket(frame=np.zeros((180,320,3),np.uint8),timestamp=time.monotonic(),
                     face=(20,20,40,40),identity_ready=True,ready=True)
-                self.assertFalse(self.app.valid_observer(self.app.live_preview_packet(prior)))
+                self.assertEqual(self.app.observation_candidates(self.app.live_preview_packet(prior)), [])
             finally:
                 worker.stop();driver_gate.set();inference_gate.set();worker.join(2)
             self.assertFalse(worker.is_alive())

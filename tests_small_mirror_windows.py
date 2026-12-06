@@ -124,61 +124,6 @@ class WindowBindingTests(unittest.TestCase):
         self.assertEqual(self.api.thumbnails,set())
 
 
-class LocalRecordingPanelTests(unittest.TestCase):
-    def setUp(self):
-        self.panel=panels.RecordingsPanel.__new__(panels.RecordingsPanel)
-        self.panel.window=MagicMock();self.panel.canvas=MagicMock()
-        self.panel.capture=MagicMock();self.capture=self.panel.capture
-        self.panel.playing=False;self.panel.after_id=None;self.panel.image=object()
-        self.panel.directory=Path('work/v7-window-check/recordings').resolve()
-        self.panel.tree=MagicMock();self.panel.info=MagicMock()
-        self.panel.current=None
-        self.panel.paths={'0':self.panel.directory/'test.avi'}
-        self.panel.app=SimpleNamespace(recordings_panel=self.panel)
-
-    def test_pause_cancels_timer_before_resume(self):
-        self.panel.playing=True;self.panel.after_id='scheduled'
-        self.panel.play()
-        self.assertFalse(self.panel.playing)
-        self.panel.window.after_cancel.assert_called_once_with('scheduled')
-        self.assertIsNone(self.panel.after_id)
-        self.capture.release.assert_not_called()
-
-    def test_close_releases_decoder_timer_and_preview(self):
-        self.panel.after_id='scheduled';self.panel.close()
-        self.capture.release.assert_called_once_with()
-        self.panel.window.after_cancel.assert_called_once_with('scheduled')
-        self.panel.canvas.delete.assert_called_once_with('all')
-        self.assertIsNone(self.panel.capture);self.assertIsNone(self.panel.image)
-        self.assertIsNone(self.panel.app.recordings_panel)
-
-    def test_unopened_file_releases_failed_decoder(self):
-        self.panel.tree.selection.return_value=('0',)
-        failed=MagicMock();failed.isOpened.return_value=False
-        with patch.object(panels.core,'cv2',SimpleNamespace(VideoCapture=MagicMock(return_value=failed))):
-            self.panel.select()
-        self.capture.release.assert_called_once_with()
-        failed.release.assert_called_once_with()
-        self.assertIsNone(self.panel.capture)
-
-    def test_stale_selection_does_not_open_file(self):
-        self.panel.tree.selection.return_value=('missing',)
-        with patch.object(panels.core,'cv2',SimpleNamespace(VideoCapture=MagicMock())) as cv:
-            self.panel.select();cv.VideoCapture.assert_not_called()
-
-    def test_external_path_is_not_opened(self):
-        self.panel.tree.selection.return_value=('0',)
-        self.panel.paths['0']=self.panel.directory.parent/'external.avi'
-        with patch.object(panels.core,'cv2',SimpleNamespace(VideoCapture=MagicMock())) as cv:
-            self.panel.select();cv.VideoCapture.assert_not_called()
-        self.assertIsNone(self.panel.current)
-
-    def test_changed_path_cannot_be_deleted_and_decoder_is_released(self):
-        self.panel.current=self.panel.directory.parent/'external.avi'
-        with patch.object(panels.messagebox,'askyesno',return_value=True),patch.object(Path,'unlink') as remove:
-            self.panel.delete();remove.assert_not_called()
-        self.capture.release.assert_called_once_with()
-        self.assertIn('没能删除',self.panel.info.set.call_args.args[0])
 
 
 if __name__=='__main__':unittest.main(verbosity=2)
