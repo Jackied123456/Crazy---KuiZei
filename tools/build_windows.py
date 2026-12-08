@@ -39,7 +39,7 @@ def main():
     for source,_destination in data:
         if source.is_symlink() or not source.is_file():raise SystemExit('Missing or linked build input: '+source.name)
     arguments=[sys.executable,'-m','PyInstaller','--noconfirm','--onefile',
-               '--noconsole','--noupx','--name','Crazy-v13.18-CJ',
+               '--noconsole','--noupx','--name','Crazy-v13.19-CJ',
                '--specpath',str(ROOT/'build'),'--workpath',str(ROOT/'build'/'pyinstaller'),
                '--distpath',str(ROOT/'dist'),'--paths',str(ROOT),
                '--icon',str(icon),
@@ -49,7 +49,7 @@ def main():
         arguments+=['--add-data',str(source)+os.pathsep+destination]
     arguments.append(str(ROOT/'small_mirror.py'))
     subprocess.run(arguments,cwd=ROOT,check=True)
-    print('Built: dist/Crazy-v13.18-CJ.exe')
+    print('Built: dist/Crazy-v13.19-CJ.exe')
 
 
 if __name__=='__main__':

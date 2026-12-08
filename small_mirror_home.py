@@ -57,7 +57,6 @@ def build_home(app):
     heading=ttk.Frame(outer);heading.grid(row=0,column=0,sticky='ew',pady=(0,round(10*s)))
     ttk.Label(heading,text=PRODUCT_CN,font=('Microsoft YaHei UI',20,'bold')).pack(side='left')
     ttk.Label(heading,text=PRODUCT_EN.upper()+' / '+VERSION_LABEL,style='Beta.TLabel').pack(side='left',padx=round(12*s),pady=(round(5*s),0))
-    ttk.Label(heading,text='Developed by Jackie',foreground=app.MUTED,font=('Microsoft YaHei UI',8)).pack(side='right',padx=round(8*s))
     ttk.Button(heading,text='后台运行',style='Quiet.TButton',command=app.hide_settings).pack(side='right')
     ttk.Button(heading,text='设置',style='Quiet.TButton',command=app.open_preferences).pack(side='right',padx=round(5*s))
     app.home_anchor=ttk.Separator(outer);app.home_anchor.grid(row=1,column=0,sticky='ew')
